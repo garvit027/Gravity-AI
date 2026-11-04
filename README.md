@@ -371,4 +371,10 @@ What these tests deliberately do **not** claim: they cannot complete a real Goog
 - **Computer use** → CoreGraphics helper with permission checks and honest failures.
 - **Deliverable** → web app + signed `.app` + `.dmg` + `.zip`, downloadable from the running web app.
 
+## Project guides
+
+- [Complete project guide](output/pdf/Gravity_AI_Complete_Project_Guide.pdf)
+- [Contribution report](output/pdf/Gravity_AI_Project_Contribution_Report.pdf)
+- [macOS app, DMG distribution, signing and notarization guide](output/pdf/Gravity_AI_macOS_App_Complete_Guide_and_DMG_Distribution.pdf)
+
 Built for the Voice AI Hackathon. Speak. Understand. Act.
