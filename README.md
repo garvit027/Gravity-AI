@@ -41,32 +41,6 @@ There are no demo records, fabricated screenshots, or fake “sent” emails in 
 
 ---
 
-## Quick start — web
-
-```bash
-cd vocal-labs-hacathon
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-python3 server.py --port 8000
-```
-
-Open <http://127.0.0.1:8000>. Create an account, complete the three-step onboarding, then tap the orb or press `⌥ Space`.
-
-Data lives in `./data/gravity.db` by default (plus `data/notes/` and `data/tts/`). Override with:
-
-```bash
-GRAVITY_DATA_DIR="$HOME/Library/Application Support/Gravity AI" python3 server.py
-```
-
-Or use:
-
-```bash
-./start.sh
-```
-
----
-
 ## Quick start — native macOS app
 
 The built app is already in:
