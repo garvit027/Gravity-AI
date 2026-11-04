@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>en</string>
+  <key>CFBundleExecutable</key>
+  <string>GravityAI</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
+  <key>CFBundleIdentifier</key>
+  <string>ai.gravity.desktop</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>Gravity AI</string>
+  <key>CFBundleDisplayName</key>
+  <string>Gravity AI</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>3.0.0</string>
+  <key>CFBundleVersion</key>
+  <string>300</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>13.0</string>
+  <key>LSApplicationCategoryType</key>
+  <string>public.app-category.productivity</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSPrincipalClass</key>
+  <string>NSApplication</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Gravity AI uses the microphone to hear your voice commands. Audio is transcribed on this Mac or by the speech provider you configure.</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>Gravity AI turns your spoken command into text so it can take the action you asked for.</string>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>Gravity AI captures a screenshot only when you ask it to look at your screen.</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>Gravity AI controls the apps you ask it to open, type into, or click in.</string>
+  <key>NSAppleMusicUsageDescription</key>
+  <string>Gravity AI plays media only when you ask it to.</string>
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsLocalNetworking</key>
+    <true/>
+  </dict>
+</dict>
+</plist>

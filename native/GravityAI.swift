@@ -1,0 +1,762 @@
+import Cocoa
+import WebKit
+import Speech
+import AVFoundation
+import ApplicationServices
+import Carbon
+import UserNotifications
+
+final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate,
+    WKUIDelegate, SFSpeechRecognizerDelegate, NSSpeechSynthesizerDelegate {
+
+    private var window: NSWindow!
+    private var webView: WKWebView!
+    private var server: Process?
+    private var logHandle: FileHandle?
+    private var port: Int = 8765
+    private var healthTries = 0
+    private var didLoad = false
+    private let bridgeToken = UUID().uuidString
+    private var permissionTimer: Timer?
+    private var lastPermissionPayload = ""
+    private var notificationsAuthorized = false
+
+    private let speechRecognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+    private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
+    private var recognitionTask: SFSpeechRecognitionTask?
+    private let audioEngine = AVAudioEngine()
+    private var isStopping = false
+    private let synthesizer = NSSpeechSynthesizer()
+
+    private var dataDirectory: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        return base.appendingPathComponent("Gravity AI", isDirectory: true)
+    }
+
+    // MARK: - Lifecycle
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        buildMenu()
+        buildWindow()
+        startServer()
+        waitForServer()
+        synthesizer.delegate = self
+        refreshNotificationStatus()
+        permissionTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+            self?.publishPermissions()
+        }
+        if let permissionTimer {
+            RunLoop.main.add(permissionTimer, forMode: .common)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+            let defaults = UserDefaults.standard
+            if !defaults.bool(forKey: "gravity.permissionsPrompted") {
+                defaults.set(true, forKey: "gravity.permissionsPrompted")
+                self.requestPermission("microphone", openSettings: false)
+                self.requestPermission("accessibility", openSettings: false)
+                self.requestPermission("screen", openSettings: false)
+            }
+        }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        // The user often grants a permission in System Settings and comes back.
+        publishPermissions(force: true)
+        refreshNotificationStatus()
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        permissionTimer?.invalidate()
+        stopRecognition()
+        if let server, server.isRunning { server.terminate() }
+        try? logHandle?.close()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag { window.makeKeyAndOrderFront(nil) }
+        return true
+    }
+
+    // MARK: - Menu
+
+    private func buildMenu() {
+        let main = NSMenu()
+
+        let appItem = NSMenuItem()
+        main.addItem(appItem)
+        let appMenu = NSMenu()
+        appItem.submenu = appMenu
+        appMenu.addItem(withTitle: "About Gravity AI", action: #selector(about), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "Grant macOS Permissions…", action: #selector(grantPermissionsMenu), keyEquivalent: "p")
+        appMenu.addItem(withTitle: "Reset macOS Permission Grants…", action: #selector(resetPermissionsMenu), keyEquivalent: "")
+        appMenu.addItem(withTitle: "Reveal Gravity AI in Finder", action: #selector(revealAppMenu), keyEquivalent: "")
+        appMenu.addItem(withTitle: "Open Data Folder", action: #selector(openDataFolder), keyEquivalent: "")
+        appMenu.addItem(withTitle: "Open OAuth Credentials (.env)…", action: #selector(openOAuthEnvMenu), keyEquivalent: "")
+        appMenu.addItem(withTitle: "Open Server Log", action: #selector(openServerLog), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "Hide Gravity AI", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(withTitle: "Quit Gravity AI", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+
+        let editItem = NSMenuItem()
+        main.addItem(editItem)
+        let editMenu = NSMenu(title: "Edit")
+        editItem.submenu = editMenu
+        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+
+        let viewItem = NSMenuItem()
+        main.addItem(viewItem)
+        let viewMenu = NSMenu(title: "View")
+        viewItem.submenu = viewMenu
+        viewMenu.addItem(withTitle: "Reload", action: #selector(reload), keyEquivalent: "r")
+        viewMenu.addItem(withTitle: "Command Center", action: #selector(goHome), keyEquivalent: "1")
+
+        let windowItem = NSMenuItem()
+        main.addItem(windowItem)
+        let windowMenu = NSMenu(title: "Window")
+        windowItem.submenu = windowMenu
+        windowMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.miniaturize(_:)), keyEquivalent: "m")
+        windowMenu.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        NSApp.windowsMenu = windowMenu
+
+        NSApp.mainMenu = main
+    }
+
+    // MARK: - Window
+
+    private func buildWindow() {
+        let config = WKWebViewConfiguration()
+        config.preferences.setValue(true, forKey: "developerExtrasEnabled")
+        config.defaultWebpagePreferences.allowsContentJavaScript = true
+        config.mediaTypesRequiringUserActionForPlayback = []
+        config.websiteDataStore = .default()
+        config.userContentController.add(self, name: "gravity")
+
+        webView = WKWebView(frame: .zero, configuration: config)
+        webView.navigationDelegate = self
+        webView.uiDelegate = self
+        webView.setValue(false, forKey: "drawsBackground")
+        if #available(macOS 13.3, *) { webView.isInspectable = true }
+
+        window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1360, height: 920),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "Gravity AI"
+        window.minSize = NSSize(width: 980, height: 700)
+        window.contentView = webView
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    // MARK: - Backend
+
+    private func findPort() -> Int {
+        for candidate in 8765...8795 {
+            let fd = socket(AF_INET, SOCK_STREAM, 0)
+            if fd < 0 { continue }
+            var addr = sockaddr_in()
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = in_port_t(UInt16(candidate).bigEndian)
+            addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+            var yes: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+            let result = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            close(fd)
+            if result == 0 { return candidate }
+        }
+        return 8765
+    }
+
+    /// Create a commented credentials file the first time the app runs. The
+    /// server reads this file because Finder launch inherits no shell env.
+    private func ensureOAuthEnvFile() {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
+        let file = dataDirectory.appendingPathComponent(".env")
+        guard !fm.fileExists(atPath: file.path) else { return }
+        let template = """
+        # Gravity AI local credentials
+        #
+        # Google OAuth client (Google Cloud Console -> APIs & Services -> Credentials)
+        # Create an OAuth client of type "Web application" and add these exact
+        # authorized redirect URIs:
+        #   http://127.0.0.1:\(port)/api/connections/callback/google_workspace
+        #   http://127.0.0.1:\(port)/api/connections/callback/google_cloud
+        #
+        # Fill in the values below, then quit and reopen Gravity AI.
+        # This file is readable only by your macOS account.
+
+        GRAVITY_GOOGLE_CLIENT_ID=
+        GRAVITY_GOOGLE_CLIENT_SECRET=
+        GRAVITY_GOOGLE_CLOUD_PROJECT=
+
+        # Optional: point at a downloaded OAuth client JSON instead.
+        # GRAVITY_GOOGLE_CREDENTIALS=/Users/you/Downloads/client_secret.json
+
+        """
+        do {
+            try template.write(to: file, atomically: true, encoding: .utf8)
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        } catch {
+            // The server still works with environment variables; don't block launch.
+        }
+    }
+
+    private func startServer() {
+        guard let resources = Bundle.main.resourceURL else { return }
+        let appRoot = resources.appendingPathComponent("app", isDirectory: true)
+        let venvPython = resources.appendingPathComponent("venv/bin/python")
+        let python = FileManager.default.isExecutableFile(atPath: venvPython.path) ? venvPython.path : "/usr/bin/python3"
+        port = findPort()
+        ensureOAuthEnvFile()
+
+        let fm = FileManager.default
+        try? fm.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
+        let logURL = dataDirectory.appendingPathComponent("server.log")
+        if !fm.fileExists(atPath: logURL.path) { fm.createFile(atPath: logURL.path, contents: nil) }
+        logHandle = try? FileHandle(forWritingTo: logURL)
+        _ = try? logHandle?.seekToEnd()
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: python)
+        process.arguments = ["server.py", "--host", "127.0.0.1", "--port", "\(port)"]
+        process.currentDirectoryURL = appRoot
+        var env = ProcessInfo.processInfo.environment
+        env["GRAVITY_DATA_DIR"] = dataDirectory.path
+        env["GRAVITY_PARENT_PID"] = String(ProcessInfo.processInfo.processIdentifier)
+        env["GRAVITY_BRIDGE_TOKEN"] = bridgeToken
+        env["PYTHONUNBUFFERED"] = "1"
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        process.environment = env
+        if let logHandle {
+            process.standardOutput = logHandle
+            process.standardError = logHandle
+        }
+        do {
+            try process.run()
+            server = process
+        } catch {
+            presentError("Could not start the Gravity engine", detail: error.localizedDescription)
+        }
+    }
+
+    private func waitForServer() {
+        healthTries += 1
+        guard healthTries < 200 else {
+            presentError("Gravity engine did not start", detail: "Open the server log from the app menu to see why.")
+            return
+        }
+        guard let url = URL(string: "http://127.0.0.1:\(port)/api/health") else { return }
+        URLSession.shared.dataTask(with: url) { data, _, _ in
+            if let data,
+               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               object["ok"] as? Bool == true {
+                DispatchQueue.main.async { self.loadUI() }
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self.waitForServer() }
+            }
+        }.resume()
+    }
+
+    private func loadUI() {
+        guard !didLoad else { return }
+        didLoad = true
+        if let url = URL(string: "http://127.0.0.1:\(port)/") {
+            webView.load(URLRequest(url: url))
+        }
+    }
+
+    // MARK: - WebKit
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        window.title = "Gravity AI"
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        if let url = navigationAction.request.url,
+           navigationAction.navigationType == .linkActivated,
+           let host = url.host, host != "127.0.0.1", host != "localhost" {
+            NSWorkspace.shared.open(url)
+            decisionHandler(.cancel)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
+        let alert = NSAlert()
+        alert.messageText = "Gravity AI"
+        alert.informativeText = message
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
+        completionHandler()
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
+        let alert = NSAlert()
+        alert.messageText = "Gravity AI"
+        alert.informativeText = message
+        alert.addButton(withTitle: "Continue")
+        alert.addButton(withTitle: "Cancel")
+        completionHandler(alert.runModal() == .alertFirstButtonReturn)
+    }
+
+    // MARK: - JS bridge
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == "gravity",
+              let body = message.body as? [String: Any],
+              let action = body["action"] as? String else { return }
+
+        switch action {
+        case "startListening":
+            startRecognition()
+        case "stopListening":
+            stopRecognition()
+        case "speak":
+            let text = body["text"] as? String ?? ""
+            speakNative(text, voice: body["voice"] as? String ?? "", wordsPerMinute: body["rate"] as? Int ?? 180)
+        case "stopSpeaking":
+            synthesizer.stopSpeaking()
+        case "openPermission":
+            let pane = body["pane"] as? String ?? "accessibility"
+            requestPermission(pane, openSettings: true)
+        case "requestPermission":
+            let pane = body["pane"] as? String ?? "accessibility"
+            requestPermission(pane, openSettings: true)
+        case "getPermissions":
+            publishPermissions(force: true)
+        case "resetPermissions":
+            resetPermissionGrants()
+        case "revealApp":
+            revealAppInFinder()
+        case "openExternal":
+            // OAuth must happen in the system browser. Google and OpenAI both
+            // reject embedded webviews, and cookies/Safari profiles belong to
+            // the real browser.
+            if let raw = body["url"] as? String,
+               let url = URL(string: raw),
+               let scheme = url.scheme?.lowercased(),
+               scheme == "https" || scheme == "http" {
+                NSWorkspace.shared.open(url)
+            }
+        case "openOAuthEnv":
+            openOAuthEnvMenu()
+        default:
+            break
+        }
+    }
+
+    private func callJS(_ script: String) {
+        DispatchQueue.main.async {
+            self.webView?.evaluateJavaScript(script, completionHandler: nil)
+        }
+    }
+
+    private func jsString(_ value: String) -> String {
+        guard let data = try? JSONSerialization.data(withJSONObject: [value], options: []),
+              let wrapper = String(data: data, encoding: .utf8) else { return "\"\"" }
+        return String(wrapper.dropFirst().dropLast())
+    }
+
+    private func sendTranscript(_ text: String, final: Bool) {
+        callJS("window.GravityNative && window.GravityNative.onTranscript(\(jsString(text)), \(final ? "true" : "false"))")
+    }
+
+    private func sendError(_ text: String) {
+        callJS("window.GravityNative && window.GravityNative.onError(\(jsString(text)))")
+    }
+
+    // MARK: - Speech in
+
+    private func requestVoicePermissions() {
+        AVCaptureDevice.requestAccess(for: .audio) { _ in self.publishPermissions(force: true) }
+        SFSpeechRecognizer.requestAuthorization { _ in self.publishPermissions(force: true) }
+    }
+
+    private func startRecognition() {
+        if audioEngine.isRunning { stopRecognition() }
+        isStopping = false
+
+        let status = SFSpeechRecognizer.authorizationStatus()
+        if status == .notDetermined {
+            SFSpeechRecognizer.requestAuthorization { newStatus in
+                DispatchQueue.main.async {
+                    if newStatus == .authorized { self.startRecognition() }
+                    else { self.sendError("Speech recognition permission was denied. Allow it in System Settings.") }
+                }
+            }
+            return
+        }
+        guard status == .authorized else {
+            sendError("Speech recognition permission was denied. Open System Settings and allow Gravity AI.")
+            return
+        }
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+            AVCaptureDevice.requestAccess(for: .audio) { granted in
+                DispatchQueue.main.async {
+                    if granted { self.startRecognition() }
+                    else { self.sendError("Microphone permission was denied. Allow Gravity AI in System Settings.") }
+                }
+            }
+            return
+        }
+        guard let recognizer = speechRecognizer, recognizer.isAvailable else {
+            sendError("The macOS speech recognizer is not available right now.")
+            return
+        }
+
+        recognitionTask?.cancel()
+        recognitionTask = nil
+        recognitionRequest = SFSpeechAudioBufferRecognitionRequest()
+        guard let request = recognitionRequest else { return }
+        request.shouldReportPartialResults = true
+
+        let input = audioEngine.inputNode
+        let format = input.outputFormat(forBus: 0)
+        guard format.channelCount > 0, format.sampleRate > 0 else {
+            sendError("No microphone input was found on this Mac.")
+            return
+        }
+        input.removeTap(onBus: 0)
+        input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+            request.append(buffer)
+        }
+        audioEngine.prepare()
+
+        do {
+            try audioEngine.start()
+        } catch {
+            input.removeTap(onBus: 0)
+            sendError("Could not start the microphone: \(error.localizedDescription)")
+            return
+        }
+
+        var lastText = ""
+        recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
+            guard let self else { return }
+            if let result {
+                lastText = result.bestTranscription.formattedString
+                DispatchQueue.main.async {
+                    self.sendTranscript(lastText, final: result.isFinal)
+                }
+                if result.isFinal {
+                    DispatchQueue.main.async { self.stopRecognition(silent: true) }
+                }
+            }
+            if let error {
+                DispatchQueue.main.async {
+                    if !self.isStopping {
+                        self.sendTranscript(lastText, final: lastText.isEmpty ? false : true)
+                        if lastText.isEmpty {
+                            self.sendError("I did not catch that. \(error.localizedDescription)")
+                        }
+                    }
+                    self.stopRecognition(silent: true)
+                }
+            }
+        }
+    }
+
+    private func stopRecognition(silent: Bool = false) {
+        isStopping = true
+        if audioEngine.isRunning {
+            audioEngine.stop()
+            audioEngine.inputNode.removeTap(onBus: 0)
+        }
+        recognitionRequest?.endAudio()
+        recognitionRequest = nil
+        if !silent { recognitionTask?.cancel() }
+        recognitionTask = nil
+    }
+
+    // MARK: - Speech out
+
+    private func speakNative(_ text: String, voice: String, wordsPerMinute: Int) {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        synthesizer.stopSpeaking()
+        if !voice.isEmpty {
+            let selected = NSSpeechSynthesizer.VoiceName(rawValue: voice)
+            if NSSpeechSynthesizer.availableVoices.contains(selected) {
+                synthesizer.setVoice(selected)
+            }
+        }
+        synthesizer.rate = Float(max(90, min(320, wordsPerMinute)))
+        synthesizer.startSpeaking(text)
+    }
+
+    func speechSynthesizer(_ sender: NSSpeechSynthesizer, didFinishSpeaking finishedSpeaking: Bool) {
+        callJS("window.GravityNative && window.GravityNative.onSpeakEnd()")
+    }
+
+    // MARK: - Permissions
+
+    /// Everything macOS needs to know about this exact signed bundle.
+    private func permissionSnapshot() -> [String: Any] {
+        let appName = (Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+            ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String)
+            ?? "Gravity AI"
+        let mic = AVCaptureDevice.authorizationStatus(for: .audio)
+        let speech = SFSpeechRecognizer.authorizationStatus()
+        return [
+            "active": true,
+            "app_name": appName,
+            "app_path": Bundle.main.bundlePath,
+            "bundle_id": Bundle.main.bundleIdentifier ?? "",
+            "accessibility": AXIsProcessTrusted(),
+            "screen_recording": CGPreflightScreenCaptureAccess(),
+            "full_disk_access": hasFullDiskAccess(),
+            "automation": automationAllowed(prompt: false),
+            "microphone": mic == .authorized,
+            "speech_recognition": speech == .authorized,
+            "notifications": notificationsAuthorized,
+        ]
+    }
+
+    /// Push the snapshot to the page (instant UI update) and to Python (guards).
+    private func publishPermissions(force: Bool = false) {
+        let snapshot = permissionSnapshot()
+        guard let data = try? JSONSerialization.data(withJSONObject: snapshot, options: [.sortedKeys]),
+              let json = String(data: data, encoding: .utf8) else { return }
+        if force || json != lastPermissionPayload {
+            lastPermissionPayload = json
+            callJS("window.GravityNative && window.GravityNative.onPermissions(\(json))")
+        }
+        postSnapshotToServer(json)
+    }
+
+    private func postSnapshotToServer(_ json: String) {
+        guard let url = URL(string: "http://127.0.0.1:\(port)/api/native/permissions") else { return }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 3
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(bridgeToken, forHTTPHeaderField: "X-Gravity-Bridge")
+        request.httpBody = Data(json.utf8)
+        URLSession.shared.dataTask(with: request).resume()
+    }
+
+    private func requestPermission(_ pane: String, openSettings: Bool = true) {
+        switch pane {
+        case "accessibility":
+            let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+            _ = AXIsProcessTrustedWithOptions(options)
+        case "screen":
+            if !CGPreflightScreenCaptureAccess() { _ = CGRequestScreenCaptureAccess() }
+        case "microphone":
+            requestVoicePermissions()
+        case "speech_recognition":
+            SFSpeechRecognizer.requestAuthorization { _ in self.publishPermissions(force: true) }
+        case "automation":
+            _ = automationAllowed(prompt: true)
+        case "full_disk":
+            revealAppInFinder()
+        case "notifications":
+            UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in
+                DispatchQueue.main.async {
+                    self.refreshNotificationStatus()
+                    self.publishPermissions(force: true)
+                }
+            }
+        default:
+            break
+        }
+        if openSettings {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { self.openSettingsPane(pane) }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { self.publishPermissions(force: true) }
+    }
+
+    /// Remove grants that were recorded for an earlier signature, then ask
+    /// macOS for fresh ones. Without this, System Settings can show a switch
+    /// as on while TCC rejects the current build ("Failed to match existing
+    /// code requirement"), and clicking Grant alone cannot fix it.
+    private func resetPermissionGrants() {
+        let bundleID = Bundle.main.bundleIdentifier ?? "ai.gravity.desktop"
+        for service in ["Accessibility", "ScreenCapture"] {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+            process.arguments = ["reset", service, bundleID]
+            try? process.run()
+            process.waitUntilExit()
+        }
+        publishPermissions(force: true)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+            self.requestPermission("accessibility", openSettings: false)
+            self.requestPermission("screen", openSettings: false)
+        }
+    }
+
+    private func openSettingsPane(_ pane: String) {
+        let anchors: [String: String] = [
+            "accessibility": "Privacy_Accessibility",
+            "screen": "Privacy_ScreenCapture",
+            "full_disk": "Privacy_AllFiles",
+            "automation": "Privacy_Automation",
+            "microphone": "Privacy_Microphone",
+            "speech_recognition": "Privacy_SpeechRecognition",
+            "notifications": "Privacy_Notifications",
+        ]
+        if pane == "notifications" {
+            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.notifications") {
+                NSWorkspace.shared.open(url)
+            }
+            return
+        }
+        let anchor = anchors[pane] ?? "Privacy_Accessibility"
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(anchor)") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    private func revealAppInFinder() {
+        NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+    }
+
+    private func refreshNotificationStatus() {
+        UNUserNotificationCenter.current().getNotificationSettings { settings in
+            let authorized = settings.authorizationStatus == .authorized
+                || settings.authorizationStatus == .provisional
+            DispatchQueue.main.async {
+                if self.notificationsAuthorized != authorized {
+                    self.notificationsAuthorized = authorized
+                    self.publishPermissions(force: true)
+                }
+            }
+        }
+    }
+
+    /// Full Disk Access has no prompt API; reading a protected TCC database is
+    /// the standard probe. It only succeeds once the user has added the app.
+    private func hasFullDiskAccess() -> Bool {
+        let paths = [
+            NSHomeDirectory() + "/Library/Application Support/com.apple.TCC/TCC.db",
+            "/Library/Application Support/com.apple.TCC/TCC.db",
+        ]
+        for path in paths {
+            if let handle = FileHandle(forReadingAtPath: path) {
+                try? handle.close()
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Ask TCC whether this app may drive System Events. Passing prompt=true is
+    /// the only supported way to add Gravity AI to the Automation list.
+    private func automationAllowed(prompt: Bool) -> Bool {
+        var target = AEAddressDesc()
+        let bundleID = "com.apple.systemevents"
+        guard let data = bundleID.data(using: .utf8) else { return false }
+        let created = data.withUnsafeBytes { raw -> OSErr in
+            AECreateDesc(DescType(typeApplicationBundleID), raw.baseAddress, raw.count, &target)
+        }
+        guard created == noErr else { return false }
+        defer { AEDisposeDesc(&target) }
+        let result = AEDeterminePermissionToAutomateTarget(
+            &target,
+            AEEventClass(typeWildCard),
+            AEEventID(typeWildCard),
+            prompt
+        )
+        return result == noErr
+    }
+
+    // MARK: - Menu actions
+
+    @objc private func about() {
+        NSApp.orderFrontStandardAboutPanel(options: [
+            .applicationName: "Gravity AI",
+            .applicationVersion: "3.0",
+            .credits: NSAttributedString(string: "Voice in. Real action. Voice out.\nBuilt for the Voice AI Hackathon."),
+        ])
+    }
+
+    @objc private func grantPermissionsMenu() {
+        requestPermission("accessibility", openSettings: true)
+        publishPermissions(force: true)
+    }
+
+    @objc private func resetPermissionsMenu() {
+        let alert = NSAlert()
+        alert.messageText = "Reset macOS permission grants?"
+        alert.informativeText = "This removes Gravity AI from Accessibility and Screen Recording so macOS can bind fresh grants to this signed build. You will be asked to approve both again."
+        alert.addButton(withTitle: "Reset & Re-grant")
+        alert.addButton(withTitle: "Cancel")
+        if alert.runModal() == .alertFirstButtonReturn {
+            resetPermissionGrants()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                self.openSettingsPane("accessibility")
+            }
+        }
+    }
+
+    @objc private func openDataFolder() {
+        try? FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(dataDirectory)
+    }
+
+    @objc private func openOAuthEnvMenu() {
+        ensureOAuthEnvFile()
+        let file = dataDirectory.appendingPathComponent(".env")
+        guard FileManager.default.fileExists(atPath: file.path) else {
+            presentError("Could not create the credentials file",
+                         detail: "Create .env manually in \(dataDirectory.path).")
+            return
+        }
+        if !NSWorkspace.shared.openFile(file.path, withApplication: "TextEdit") {
+            NSWorkspace.shared.activateFileViewerSelecting([file])
+        }
+    }
+
+    @objc private func revealAppMenu() {
+        revealAppInFinder()
+    }
+
+    @objc private func openServerLog() {
+        let log = dataDirectory.appendingPathComponent("server.log")
+        if FileManager.default.fileExists(atPath: log.path) { NSWorkspace.shared.open(log) }
+    }
+
+    @objc private func reload() { webView.reload() }
+
+    @objc private func goHome() {
+        callJS("window.Gravity && window.Gravity.user && document.querySelector('[data-tab=\"command\"]')?.click()")
+    }
+
+    private func presentError(_ title: String, detail: String) {
+        DispatchQueue.main.async {
+            let alert = NSAlert()
+            alert.alertStyle = .critical
+            alert.messageText = title
+            alert.informativeText = detail
+            alert.addButton(withTitle: "OK")
+            alert.runModal()
+        }
+    }
+}
+
+let application = NSApplication.shared
+let delegate = AppDelegate()
+application.delegate = delegate
+application.run()

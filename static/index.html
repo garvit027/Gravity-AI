@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#0b0b0d">
+  <title>Gravity AI — Speak. Understand. Act.</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='30' fill='%230b0b0d'/%3E%3Ccircle cx='32' cy='32' r='9' fill='%23ff6b4a'/%3E%3Cellipse cx='32' cy='32' rx='24' ry='9' fill='none' stroke='%23f4f1ea' stroke-opacity='.55' stroke-width='2' transform='rotate(-24 32 32)'/%3E%3Ccircle cx='51' cy='21' r='3' fill='%23f4f1ea'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <div class="noise" aria-hidden="true"></div>
+
+  <!-- ============================ AUTH ============================ -->
+  <section id="authScreen" class="auth-screen">
+    <div class="auth-visual">
+      <div class="auth-brand"><span class="mark" aria-hidden="true"></span> Gravity AI</div>
+      <div class="orbit-stage" aria-hidden="true">
+        <div class="orbit orbit-a"><i></i></div>
+        <div class="orbit orbit-b"><i></i></div>
+        <div class="orbit orbit-c"><i></i></div>
+        <div class="core-orb"></div>
+      </div>
+      <div class="auth-copy">
+        <p class="eyebrow">Voice-native computer use</p>
+        <h1>Say it.<br><em>Gravity does it.</em></h1>
+        <p class="lede">A real assistant for your Mac. It hears you, reasons with the model you choose, acts in your apps, and speaks the result back.</p>
+        <ul class="auth-points">
+          <li><span>01</span> Real accounts. Your data stays yours.</li>
+          <li><span>02</span> Real mouse, keyboard and screen control.</li>
+          <li><span>03</span> Real expenses, tickets, mail, reminders.</li>
+        </ul>
+      </div>
+      <p class="auth-foot">Speak. Understand. Act. <span>·</span> Built for the Voice AI Hackathon</p>
+    </div>
+
+    <div class="auth-panel">
+      <div class="auth-card">
+        <div class="auth-tabs" role="tablist">
+          <button class="auth-tab active" data-auth-tab="login" role="tab">Sign in</button>
+          <button class="auth-tab" data-auth-tab="register" role="tab">Create account</button>
+        </div>
+
+        <form id="loginForm" class="auth-form" autocomplete="on">
+          <h2>Welcome back</h2>
+          <p class="muted">Sign in to the Gravity account on this Mac.</p>
+          <label class="field">
+            <span>Email</span>
+            <input type="email" name="email" placeholder="you@example.com" autocomplete="email" required>
+          </label>
+          <label class="field">
+            <span>Password</span>
+            <input type="password" name="password" placeholder="Your password" autocomplete="current-password" required>
+          </label>
+          <button class="btn primary wide" type="submit">Sign in <span class="arrow">→</span></button>
+          <p class="form-error" id="loginError" role="alert"></p>
+        </form>
+
+        <form id="registerForm" class="auth-form hidden" autocomplete="on">
+          <h2>Create your account</h2>
+          <p class="muted">One account per person. Everything you create is scoped to you.</p>
+          <label class="field">
+            <span>Name</span>
+            <input type="text" name="name" placeholder="Your name" autocomplete="name" required minlength="2">
+          </label>
+          <label class="field">
+            <span>Email</span>
+            <input type="email" name="email" placeholder="you@example.com" autocomplete="email" required>
+          </label>
+          <label class="field">
+            <span>Password</span>
+            <input type="password" name="password" placeholder="At least 8 characters" autocomplete="new-password" minlength="8" required>
+          </label>
+          <button class="btn primary wide" type="submit">Create account <span class="arrow">→</span></button>
+          <p class="form-error" id="registerError" role="alert"></p>
+          <p class="fineprint">Passwords are scrypt-hashed. OAuth tokens and other secrets are stored in the macOS Keychain, not in the database.</p>
+        </form>
+      </div>
+      <div class="auth-meta">
+        <span class="dot live"></span><span id="serverStatus">Connecting to local Gravity engine…</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================ APP ============================ -->
+  <div id="mainScreen" class="shell hidden">
+    <header class="topbar">
+      <button class="icon-btn mobile-only" id="menuBtn" aria-label="Open navigation">
+        <svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+      </button>
+      <a class="brand" href="#" data-tab="command" aria-label="Gravity AI home">
+        <span class="mark" aria-hidden="true"></span>
+        <span>Gravity <b>AI</b></span>
+      </a>
+      <div class="top-status">
+        <button class="chip" id="providerChip" data-tab="settings" title="AI provider">Local engine</button>
+        <button class="chip" id="connectionsChip" data-tab="settings" title="Connected accounts">Connect accounts</button>
+        <button class="chip" id="permissionChip" data-tab="computer" title="macOS permissions">Permissions</button>
+        <span class="clock" id="clock">--:--</span>
+        <a class="chip download" href="/api/download/dmg" id="downloadBtn" title="Download the macOS app">
+          <svg viewBox="0 0 24 24"><path d="M12 3v12m0 0 4-4m-4 4-4-4M5 21h14"/></svg> Mac app
+        </a>
+        <button class="user-pill" id="userBtn" aria-haspopup="true">
+          <span class="avatar" id="userAvatar">G</span>
+          <span id="userName">Account</span>
+          <svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+        </button>
+      </div>
+      <div class="user-menu hidden" id="userMenu">
+        <div class="menu-head"><strong id="menuName">Account</strong><small id="menuEmail"></small></div>
+        <button data-tab="settings">Settings</button>
+        <button data-tab="activity">Activity log</button>
+        <button data-act="logout" class="danger">Sign out</button>
+      </div>
+    </header>
+
+    <aside class="sidebar" id="sidebar">
+      <button class="talk-btn" data-act="focusTalk">
+        <span class="talk-orb"></span>
+        <span><b>Talk to Gravity</b><small>⌥ Space</small></span>
+      </button>
+
+      <nav class="nav">
+        <p class="nav-label">Workspace</p>
+        <button class="nav-item active" data-tab="command">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9 17 7M7 17l-2.1 2.1"/></svg>
+          Command center
+        </button>
+        <button class="nav-item" data-tab="computer">
+          <svg viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+          Computer use <span class="badge" id="permBadge">!</span>
+        </button>
+        <button class="nav-item" data-tab="expenses">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M15 8H9a2 2 0 0 0 0 4h6a2 2 0 0 1 0 4H9M12 6v12"/></svg>
+          Expenses <span class="badge count" id="expBadge">0</span>
+        </button>
+        <button class="nav-item" data-tab="tasks">
+          <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="17" rx="2"/><path d="M8 2v4M16 2v4M3 10h18M8 15l2 2 4-4"/></svg>
+          Tasks <span class="badge count" id="taskBadge">0</span>
+        </button>
+        <button class="nav-item" data-tab="tickets">
+          <svg viewBox="0 0 24 24"><path d="M3 9a2 2 0 0 1 0 4v3a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-3a2 2 0 0 1 0-4V6a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2Z"/><path d="M13 7v2M13 12v2M13 17v2"/></svg>
+          Grievances <span class="badge count" id="ticketBadge">0</span>
+        </button>
+        <button class="nav-item" data-tab="mail">
+          <svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-10 6L2 7"/></svg>
+          Mail
+        </button>
+        <button class="nav-item" data-tab="notes">
+          <svg viewBox="0 0 24 24"><path d="M4 4h11l5 5v11H4z"/><path d="M8 12h8M8 16h6M8 8h3"/></svg>
+          Knowledge
+        </button>
+
+        <p class="nav-label">System</p>
+        <button class="nav-item" data-tab="activity">
+          <svg viewBox="0 0 24 24"><path d="M4 19V5M4 19h16M8 15l3-4 3 2 4-6"/></svg>
+          Activity
+        </button>
+        <button class="nav-item" data-tab="settings">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1-1.6 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.6-1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></svg>
+          Settings
+        </button>
+      </nav>
+
+      <div class="sidebar-foot">
+        <div class="truth-card">
+          <span class="dot live"></span>
+          <div><b>No demo data</b><small>Every record is created by you. Every action is logged.</small></div>
+        </div>
+      </div>
+    </aside>
+
+    <main class="view" id="view" tabindex="-1"></main>
+    <div class="sidebar-scrim hidden" id="sidebarScrim"></div>
+  </div>
+
+  <!-- ============================ ONBOARDING ============================ -->
+  <div class="modal-wrap hidden" id="onboarding">
+    <div class="modal onboarding">
+      <div class="onboard-head">
+        <div class="orbit-mini" aria-hidden="true"><span></span></div>
+        <div>
+          <p class="eyebrow">Set up Gravity</p>
+          <h2 id="onboardTitle">Give Gravity a voice</h2>
+          <p class="muted" id="onboardSub">Three quick steps. You can change everything later in Settings.</p>
+        </div>
+        <button class="icon-btn" data-act="skipOnboarding" aria-label="Skip">×</button>
+      </div>
+      <div class="onboard-progress"><i id="onboardBar" style="width:33%"></i></div>
+      <div id="onboardBody"></div>
+      <div class="onboard-foot">
+        <button class="btn ghost" data-act="onboardBack" id="onboardBack">Back</button>
+        <button class="btn primary" data-act="onboardNext" id="onboardNext">Continue <span class="arrow">→</span></button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-stack" id="toasts" aria-live="polite"></div>
+  <audio id="serverAudio" preload="none"></audio>
+  <script src="/static/views.js"></script>
+  <script src="/static/views-data.js"></script>
+  <script src="/static/views-settings.js"></script>
+  <script src="/static/app.js"></script>
+  <script src="/static/actions.js"></script>
+</body>
+</html>
