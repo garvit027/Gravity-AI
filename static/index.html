@@ -97,9 +97,6 @@
         <button class="chip" id="connectionsChip" data-tab="settings" title="Connected accounts">Connect accounts</button>
         <button class="chip" id="permissionChip" data-tab="computer" title="macOS permissions">Permissions</button>
         <span class="clock" id="clock">--:--</span>
-        <a class="chip download" href="/api/download/dmg" id="downloadBtn" title="Download the macOS app">
-          <svg viewBox="0 0 24 24"><path d="M12 3v12m0 0 4-4m-4 4-4-4M5 21h14"/></svg> Mac app
-        </a>
         <button class="user-pill" id="userBtn" aria-haspopup="true">
           <span class="avatar" id="userAvatar">G</span>
           <span id="userName">Account</span>
@@ -150,8 +147,32 @@
           <svg viewBox="0 0 24 24"><path d="M4 4h11l5 5v11H4z"/><path d="M8 12h8M8 16h6M8 8h3"/></svg>
           Knowledge
         </button>
+        <button class="nav-item" data-tab="memory">
+          <svg viewBox="0 0 24 24"><path d="M12 3a4 4 0 0 0-4 4v1a4 4 0 0 0 0 8v1a4 4 0 0 0 8 0v-1a4 4 0 0 0 0-8V7a4 4 0 0 0-4-4Z"/><path d="M12 7v10M9 12h6"/></svg>
+          Memory <span class="badge count" id="memoryBadge">0</span>
+        </button>
+        <button class="nav-item" data-tab="automations">
+          <svg viewBox="0 0 24 24"><path d="M12 3v4M12 17v4M3 12h4M17 12h4"/><circle cx="12" cy="12" r="4"/><path d="M5.6 5.6 8.4 8.4M15.6 15.6l2.8 2.8M18.4 5.6l-2.8 2.8M8.4 15.6l-2.8 2.8"/></svg>
+          Automations
+        </button>
+        <button class="nav-item" data-tab="integrations">
+          <svg viewBox="0 0 24 24"><path d="M9 2v6M15 2v6M7 8h10v4a5 5 0 0 1-10 0z"/><path d="M12 17v5"/></svg>
+          Integrations
+        </button>
 
         <p class="nav-label">System</p>
+        <button class="nav-item" data-tab="bridge">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18"/></svg>
+          Browser bridge
+        </button>
+        <button class="nav-item" data-tab="companion">
+          <svg viewBox="0 0 24 24"><rect x="6" y="2" width="12" height="20" rx="3"/><path d="M10 18h4"/></svg>
+          Remote companion
+        </button>
+        <button class="nav-item" data-tab="phone">
+          <svg viewBox="0 0 24 24"><rect x="6" y="2" width="12" height="20" rx="3"/><path d="M10 18h4"/><path d="M9 6h6"/></svg>
+          Phone
+        </button>
         <button class="nav-item" data-tab="activity">
           <svg viewBox="0 0 24 24"><path d="M4 19V5M4 19h16M8 15l3-4 3 2 4-6"/></svg>
           Activity
@@ -165,7 +186,7 @@
       <div class="sidebar-foot">
         <div class="truth-card">
           <span class="dot live"></span>
-          <div><b>No demo data</b><small>Every record is created by you. Every action is logged.</small></div>
+          <div><b>Garvit Juneja</b><small>Project for the Vocal Labs Hackathon</small></div>
         </div>
       </div>
     </aside>
@@ -200,6 +221,7 @@
   <script src="/static/views.js"></script>
   <script src="/static/views-data.js"></script>
   <script src="/static/views-settings.js"></script>
+  <script src="/static/views-expansion.js"></script>
   <script src="/static/app.js"></script>
   <script src="/static/actions.js"></script>
 </body>

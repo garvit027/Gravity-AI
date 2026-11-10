@@ -1,0 +1,26 @@
+{
+  "name": "Gravity — your Mac in your pocket",
+  "short_name": "Gravity",
+  "description": "Control your MacBook from your phone, including with the lid closed.",
+  "start_url": "/m",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#07070b",
+  "theme_color": "#07070b",
+  "categories": ["productivity", "utilities"],
+  "icons": [
+    {
+      "src": "/static/mobile/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/static/mobile/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

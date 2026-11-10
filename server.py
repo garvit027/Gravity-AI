@@ -8,6 +8,7 @@ real voice in/out. Run with:
 
 from __future__ import annotations
 
+import asyncio
 import argparse
 import json
 import os
@@ -20,7 +21,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
-from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -43,12 +44,15 @@ if os.environ.get("GRAVITY_DISABLE_ENV_FILES", "").lower() not in {"1", "true", 
         protected=_ORIGINAL_ENV,
     )
 
-from backend import db, knowledge_store, llm, native_bridge, oauth_google, oauth_openai, voice
+from backend import (bridge, companion, db, integrations, keepawake, knowledge_store, llm, mcp,
+                     memory, native_bridge, oauth_google, oauth_openai, remote, routines, undo,
+                     updates, vault, vision, voice, workspace_browser)
 from backend.computer_control import controller
+from backend.reminders import scheduler as reminder_scheduler
 from backend.secrets_store import (SECRET_KEYS, all_secret_keys, delete_secret, get_key,
                                    get_secret, has_secret, set_secret)
 from backend.tools import ToolContext, execute_tool
-VERSION = "3.0.0"
+VERSION = "3.2.0"
 _started_at = time.time()
 _last_screenshot: Optional[str] = None
 
@@ -68,7 +72,18 @@ async def lifespan(app: FastAPI):
                     os._exit(0)
         threading.Thread(target=watch_parent, daemon=True).start()
 
+    # Deliver due tasks and events even when no browser tab is open.
+    reminder_scheduler.start()
+    # Scheduled routines only ever create approvals by default, and the
+    # Telegram companion polls only for users who have paired a chat.
+    routines.scheduler.start()
+    companion.scheduler.start()
+
     yield
+
+    companion.scheduler.stop()
+    routines.scheduler.stop()
+    reminder_scheduler.stop()
 
 
 app = FastAPI(title="Gravity AI", version=VERSION, docs_url=None, redoc_url=None, lifespan=lifespan)
@@ -172,6 +187,11 @@ class EmailBody(BaseModel):
     send: bool = False
 
 
+class MemoryBody(BaseModel):
+    content: str
+    tags: str = ""
+
+
 class NoteBody(BaseModel):
     title: str
     content: str
@@ -234,6 +254,43 @@ class SpeakBody(BaseModel):
 
 class ScrollBody(BaseModel):
     amount: int
+
+
+class RoutineBody(BaseModel):
+    name: str
+    steps: List[Dict[str, Any]] = Field(default_factory=list)
+    schedule: str = ""
+    require_approval: Optional[bool] = None
+
+
+class RoutineUpdateBody(BaseModel):
+    name: Optional[str] = None
+    steps: Optional[List[Dict[str, Any]]] = None
+    schedule: Optional[str] = None
+    enabled: Optional[bool] = None
+    require_approval: Optional[bool] = None
+
+
+class ApprovalBody(BaseModel):
+    approve: bool = True
+
+
+class IntegrationBody(BaseModel):
+    payload: Dict[str, Any] = Field(default_factory=dict)
+
+
+class BridgeResultBody(BaseModel):
+    id: str
+    result: Dict[str, Any] = Field(default_factory=dict)
+
+
+class CompanionNotifyBody(BaseModel):
+    text: str
+
+
+class VisionBody(BaseModel):
+    prompt: str = ""
+    display: Optional[int] = None
 
 
 # ---------------------------------------------------------------------------
@@ -679,6 +736,54 @@ async def command(body: CommandBody, user: dict = Depends(current_user)):
     return result
 
 
+@app.post("/api/reminders/run")
+def run_reminders(user: dict = Depends(current_user)):
+    fired = reminder_scheduler.run_once()
+    return {"ok": True, "fired": fired, "count": len(fired)}
+
+
+@app.get("/api/reminders/status")
+def reminder_status(user: dict = Depends(current_user)):
+    return {
+        "last_run": reminder_scheduler.last_run,
+        "fired_total": reminder_scheduler.fired_total,
+        "interval_seconds": reminder_scheduler.interval,
+        "due_now": db.due_reminders(),
+    }
+
+
+@app.get("/api/system/browser")
+def system_browser(user: dict = Depends(current_user)):
+    from backend import browser_actions
+    return browser_actions.browser_status()
+
+
+@app.get("/api/system/readiness")
+def system_readiness(user: dict = Depends(current_user)):
+    from backend import browser_actions
+    perms = controller.check_permissions()
+    connections = _connection_payload(user)
+    google = (connections.get("connections") or {}).get("google_workspace") or {}
+    settings = db.get_settings(user["id"])
+    smtp = bool(settings.get("smtp_host") and settings.get("smtp_user") and get_key(user["id"], "smtp_password"))
+    return {
+        "provider": llm.provider_status(user["id"]),
+        "google_connected": bool(google.get("connected")),
+        "smtp_configured": smtp,
+        "browser": browser_actions.browser_status(),
+        "reminders": {"last_run": reminder_scheduler.last_run,
+                      "fired_total": reminder_scheduler.fired_total,
+                      "due_now": len(db.due_reminders())},
+        "permissions": {
+            "accessibility": bool(perms.get("accessibility")),
+            "screen_recording": bool(perms.get("screen_recording")),
+            "automation": bool(perms.get("automation")),
+            "microphone": perms.get("microphone"),
+            "notifications": bool(perms.get("notifications")),
+        },
+    }
+
+
 # ---------------------------------------------------------------------------
 # Dashboard + records
 # ---------------------------------------------------------------------------
@@ -844,6 +949,33 @@ def delete_note(note_id: int, user: dict = Depends(current_user)):
         raise HTTPException(status_code=404, detail="Note not found")
     knowledge_store.delete_note_file(row.get("file_path", ""))
     return {"ok": True}
+
+
+@app.get("/api/memories")
+def memories(user: dict = Depends(current_user)):
+    return {"items": db.list_memories(user["id"], 100)}
+
+
+@app.post("/api/memories")
+def create_memory(body: MemoryBody, user: dict = Depends(current_user)):
+    try:
+        row = db.add_memory(user["id"], body.content, body.tags)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "item": row}
+
+
+@app.delete("/api/memories/{memory_id}")
+def delete_memory(memory_id: int, user: dict = Depends(current_user)):
+    row = db.delete_memory(user["id"], memory_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="Memory not found")
+    return {"ok": True}
+
+
+@app.delete("/api/memories")
+def clear_memory(user: dict = Depends(current_user)):
+    return {"ok": True, "deleted": db.clear_memories(user["id"])}
 
 
 @app.get("/api/events")
@@ -1033,6 +1165,554 @@ def computer_shortcut(body: OpenAppBody, user: dict = Depends(current_user)):
 
 
 # ---------------------------------------------------------------------------
+# Browser extension bridge
+# ---------------------------------------------------------------------------
+
+def _bridge_user(request: Request) -> int:
+    token = request.headers.get("x-gravity-bridge", "") or _bearer(request)
+    user_id = bridge.user_for_token(token)
+    if not user_id:
+        raise HTTPException(status_code=401, detail="Invalid or rotated bridge token")
+    return user_id
+
+
+@app.get("/api/bridge/hello")
+def bridge_hello(request: Request):
+    user_id = _bridge_user(request)
+    bridge.touch(user_id)
+    user = db.get_user_by_id(user_id) or {}
+    data = bridge.status(user_id)
+    return {
+        "ok": True,
+        "user": user.get("name") or user.get("email") or f"account {user_id}",
+        "capabilities": data["capabilities"],
+        "server_time": datetime.now().astimezone().isoformat(timespec="seconds"),
+    }
+
+
+@app.get("/api/bridge/poll")
+def bridge_poll(request: Request, timeout: float = 25.0):
+    user_id = _bridge_user(request)
+    command = bridge.poll(user_id, timeout=timeout)
+    return {"command": command}
+
+
+@app.post("/api/bridge/result")
+def bridge_result(body: BridgeResultBody, request: Request):
+    user_id = _bridge_user(request)
+    ok = bridge.submit(user_id, body.id, body.result)
+    return {"ok": ok}
+
+
+@app.get("/api/bridge/file")
+def bridge_file(request: Request, path: str = ""):
+    user_id = _bridge_user(request)
+    bridge.touch(user_id)
+    return bridge.read_file(path)
+
+
+@app.get("/api/bridge/status")
+def bridge_status(user: dict = Depends(current_user)):
+    bridge.ensure_token(user["id"])
+    data = bridge.status(user["id"])
+    data["workspace"] = workspace_browser.status(user["id"])
+    data["setup"] = bridge.setup_snippet(
+        str(db.get_settings(user["id"]).get("bridge_token") or ""),
+        "http://127.0.0.1:8765",
+    )
+    return data
+
+
+@app.post("/api/bridge/token/rotate")
+def bridge_rotate(user: dict = Depends(current_user)):
+    token = bridge.rotate_token(user["id"])
+    return {"ok": True, "token": token,
+            "message": "Rotated. Update the token in the extension options."}
+
+
+@app.websocket("/api/bridge/ws")
+async def bridge_websocket(websocket: WebSocket, token: str = ""):
+    """Persistent transport for the Chrome extension.
+
+    A WebSocket keeps the MV3 service worker alive, so commands are delivered
+    immediately instead of waiting for a 30-second alarm after the worker is
+    suspended. The HTTP long-poll remains available as a fallback.
+    """
+    user_id = bridge.user_for_token(token)
+    if not user_id:
+        await websocket.close(code=4401)
+        return
+    await websocket.accept()
+    bridge.touch(user_id)
+
+    async def sender() -> None:
+        while True:
+            command = await asyncio.to_thread(bridge.poll, user_id, 2.0)
+            try:
+                if command:
+                    await websocket.send_json({"type": "command", "command": command})
+                else:
+                    await websocket.send_json({"type": "ping"})
+            except Exception:  # noqa: BLE001 - socket went away; drop this session
+                return
+
+    async def receiver() -> None:
+        while True:
+            message = await websocket.receive_json()
+            if not isinstance(message, dict):
+                continue
+            kind = str(message.get("type") or "")
+            if kind == "result":
+                bridge.submit(user_id, str(message.get("id") or ""), message.get("result") or {})
+            elif kind in {"pong", "ping"}:
+                bridge.touch(user_id)
+
+    send_task = asyncio.create_task(sender())
+    recv_task = asyncio.create_task(receiver())
+    try:
+        await asyncio.wait({send_task, recv_task}, return_when=asyncio.FIRST_COMPLETED)
+    except WebSocketDisconnect:
+        pass
+    finally:
+        for task in (send_task, recv_task):
+            task.cancel()
+        for task in (send_task, recv_task):
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+
+
+# ---------------------------------------------------------------------------
+# Phone companion (mobile app)
+# ---------------------------------------------------------------------------
+
+# Recent phone commands, keyed by client request id, so a lost response cannot
+# cause the same action to execute twice.
+_MOBILE_REQUESTS: Dict[str, tuple] = {}
+
+
+def _device_user(request: Request) -> dict:
+    token = request.headers.get("x-gravity-device", "")
+    user_id = remote.user_for_token(token)
+    if not user_id:
+        raise HTTPException(status_code=401, detail="Pair this phone with Gravity on your Mac first.")
+    if remote.paused(user_id):
+        raise HTTPException(status_code=403, detail="Remote control is paused on your Mac.")
+    user = db.get_user_by_id(user_id)
+    if not user:
+        raise HTTPException(status_code=401, detail="This device token no longer maps to an account.")
+    return user
+
+
+class PairBody(BaseModel):
+    code: str
+    device_name: str = "Phone"
+    platform: str = "android"
+
+
+class MobileCommandBody(BaseModel):
+    text: str
+    history: List[Dict[str, Any]] = []
+    request_id: str = ""
+
+
+class KeepAwakeBody(BaseModel):
+    minutes: int = 120
+
+
+@app.post("/api/mobile/pair")
+def mobile_pair(body: PairBody, request: Request):
+    _check_rate(f"pair:{_client_key(request)}", limit=12, window=900)
+    result = remote.pair(body.code, body.device_name, body.platform)
+    if not result.get("ok"):
+        raise HTTPException(status_code=400, detail=result.get("message") or "Pairing failed")
+    return result
+
+
+@app.get("/api/mobile/session")
+def mobile_session(user: dict = Depends(_device_user)):
+    return {"ok": True, "user": {"name": user["name"], "email": user["email"]}}
+
+
+@app.get("/api/mobile/status")
+def mobile_status(user: dict = Depends(_device_user)):
+    user_id = user["id"]
+    connected = bridge.connected(user_id)
+    approvals = db.list_approvals(user_id, "pending")
+    return {
+        "ok": True,
+        "version": VERSION,
+        "user": {"name": user["name"], "email": user["email"]},
+        "bridge": {"connected": connected, **({"last_seen_seconds": bridge.status(user_id)["last_seen_seconds"]} if connected else {})},
+        "keepawake": keepawake.status(),
+        "approvals_pending": len(approvals),
+        "recent": db.list_audit(user_id, 8),
+    }
+
+
+@app.post("/api/mobile/command")
+async def mobile_command(body: MobileCommandBody, user: dict = Depends(_device_user)):
+    text = (body.text or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Say or type a command first")
+    if len(text) > 4000:
+        raise HTTPException(status_code=413, detail="Command is too long")
+    # A phone that lost the response may retry. Remember recent request ids so a
+    # retry returns the original result instead of running the action twice.
+    request_id = (body.request_id or "")[:80]
+    if request_id:
+        cached = _MOBILE_REQUESTS.get(request_id)
+        if cached and time.time() - cached[0] < 900:
+            return cached[1]
+    result = await llm.run_agent(user["id"], text, body.history, "mobile", user.get("name", ""))
+    result["user"] = {"name": user["name"], "email": user["email"]}
+    result["at"] = datetime.now().astimezone().isoformat(timespec="seconds")
+    if request_id:
+        _MOBILE_REQUESTS[request_id] = (time.time(), result)
+        if len(_MOBILE_REQUESTS) > 200:
+            for key, _ in sorted(_MOBILE_REQUESTS.items(), key=lambda item: item[1][0])[:50]:
+                _MOBILE_REQUESTS.pop(key, None)
+    return result
+
+
+@app.get("/api/mobile/approvals")
+def mobile_approvals(user: dict = Depends(_device_user)):
+    return {"items": db.list_approvals(user["id"], "pending")}
+
+
+@app.post("/api/mobile/approvals/{approval_id}")
+def mobile_approval(approval_id: int, body: ApprovalBody, user: dict = Depends(_device_user)):
+    return routines.approve(user["id"], approval_id, approve=body.approve)
+
+
+@app.get("/api/mobile/keepawake")
+def mobile_keepawake(user: dict = Depends(_device_user)):
+    return keepawake.status()
+
+
+@app.post("/api/mobile/keepawake")
+def mobile_keepawake_on(body: KeepAwakeBody, user: dict = Depends(_device_user)):
+    # The phone cannot type the Mac password, so do not hold the request open
+    # for two minutes waiting for a prompt nobody may be standing in front of.
+    return keepawake.arm_lid_closed(minutes=body.minutes, prompt_timeout=45)
+
+
+@app.post("/api/mobile/keepawake/awake")
+def mobile_keepawake_awake(user: dict = Depends(_device_user)):
+    return keepawake.keep_awake()
+
+
+@app.delete("/api/mobile/keepawake")
+def mobile_keepawake_off(user: dict = Depends(_device_user)):
+    keepawake.allow_sleep()
+    return keepawake.disarm_lid_closed()
+
+
+@app.get("/api/mobile/screenshot")
+async def mobile_screenshot(user: dict = Depends(_device_user)):
+    global _last_screenshot
+    result = await asyncio.to_thread(_run_tool, user, "take_screenshot", {})
+    path = (result.get("data") or {}).get("path")
+    if not result.get("ok") or not path or not os.path.exists(path):
+        return JSONResponse({"ok": False, "status": result.get("status", "error"),
+                             "message": result.get("message", "Screenshot failed.")})
+    _last_screenshot = path
+    return FileResponse(path, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+
+# --- pairing and device management from the Mac UI ---
+
+@app.post("/api/mobile/pair-code")
+def mobile_pair_code(user: dict = Depends(current_user)):
+    code = remote.create_code(user["id"])
+    host = os.environ.get("GRAVITY_PUBLIC_URL") or _lan_url()
+    return {"ok": True, **code, "url": f"{host}/m", "lan_url": _lan_url()}
+
+
+class PauseBody(BaseModel):
+    paused: bool
+
+
+@app.get("/api/mobile/pause")
+def mobile_pause_status(user: dict = Depends(current_user)):
+    return {"ok": True, "paused": remote.paused(user["id"])}
+
+
+@app.post("/api/mobile/pause")
+def mobile_pause(body: PauseBody, user: dict = Depends(current_user)):
+    return remote.set_paused(user["id"], body.paused)
+
+
+@app.get("/api/mobile/devices")
+def mobile_devices(user: dict = Depends(current_user)):
+    return {
+        **remote.status(user["id"]),
+        "url": f"{_lan_url()}/m",
+        "lan_url": _lan_url(),
+        "keepawake": keepawake.status(),
+    }
+
+
+@app.delete("/api/mobile/devices/{device_id}")
+def mobile_device_revoke(device_id: int, user: dict = Depends(current_user)):
+    ok = remote.revoke(user["id"], device_id)
+    return {"ok": ok, "message": "That phone can no longer reach Gravity." if ok else "Device not found."}
+
+
+# --- keep-awake from the Mac UI (the mobile endpoints use a device token) ---
+
+@app.get("/api/keepawake")
+def keepawake_status(user: dict = Depends(current_user)):
+    return keepawake.status()
+
+
+@app.post("/api/keepawake")
+def keepawake_arm(body: KeepAwakeBody, user: dict = Depends(current_user)):
+    return keepawake.arm_lid_closed(minutes=body.minutes)
+
+
+@app.post("/api/keepawake/awake")
+def keepawake_awake(user: dict = Depends(current_user)):
+    return keepawake.keep_awake()
+
+
+@app.delete("/api/keepawake")
+def keepawake_release(user: dict = Depends(current_user)):
+    keepawake.allow_sleep()
+    return keepawake.disarm_lid_closed()
+
+
+def _lan_url() -> str:
+    """Best-effort LAN address the phone can reach."""
+    import socket
+    host = os.environ.get("GRAVITY_LAN_IP", "")
+    if not host:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.connect(("192.168.255.255", 1))
+            host = sock.getsockname()[0]
+        except Exception:  # noqa: BLE001
+            host = "127.0.0.1"
+        finally:
+            sock.close()
+    port = os.environ.get("PORT", "8765")
+    return f"http://{host}:{port}"
+
+
+@app.get("/m", response_class=HTMLResponse)
+def mobile_index():
+    path = os.path.join(STATIC_DIR, "mobile", "index.html")
+    if os.path.exists(path):
+        return FileResponse(path)
+    return HTMLResponse("<h1>Gravity AI mobile</h1><p>Mobile app files are missing.</p>", status_code=500)
+
+
+# ---------------------------------------------------------------------------
+# Routines, approvals and undo
+# ---------------------------------------------------------------------------
+
+@app.get("/api/routines")
+def routines_list(user: dict = Depends(current_user)):
+    payload = routines.list_with_runs(user["id"])
+    payload["scheduler"] = routines.scheduler.status()
+    for row in payload["routines"]:
+        row["schedule_label"] = routines.describe(str(row.get("schedule") or ""))
+    return payload
+
+
+@app.post("/api/routines")
+def routines_create(body: RoutineBody, user: dict = Depends(current_user)):
+    try:
+        routine = routines.create(user["id"], body.name, body.steps, body.schedule, body.require_approval)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    db.add_audit(user["id"], intent="create_routine", tool="create_routine",
+                 tool_result={"ok": True, "routine_id": routine["id"]}, source="ui")
+    return routine
+
+
+@app.patch("/api/routines/{routine_id}")
+def routines_update(routine_id: int, body: RoutineUpdateBody, user: dict = Depends(current_user)):
+    changes = {key: value for key, value in body.model_dump().items() if value is not None}
+    try:
+        routine = routines.update(user["id"], routine_id, **changes)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if not routine:
+        raise HTTPException(status_code=404, detail="Routine not found")
+    return routine
+
+
+@app.delete("/api/routines/{routine_id}")
+def routines_delete(routine_id: int, user: dict = Depends(current_user)):
+    if not db.delete_routine(user["id"], routine_id):
+        raise HTTPException(status_code=404, detail="Routine not found")
+    return {"ok": True}
+
+
+@app.post("/api/routines/{routine_id}/run")
+def routines_run(routine_id: int, body: ApprovalBody | None = None, user: dict = Depends(current_user)):
+    approved = bool(body.approve) if body else False
+    return routines.run_now(user["id"], routine_id, approved=approved)
+
+
+@app.get("/api/routines/{routine_id}/dry-run")
+def routines_dry_run(routine_id: int, user: dict = Depends(current_user)):
+    routine = db.get_routine(user["id"], routine_id)
+    if not routine:
+        raise HTTPException(status_code=404, detail="Routine not found")
+    return routines.dry_run(user["id"], routine)
+
+
+@app.get("/api/approvals")
+def approvals_list(status: str = "pending", user: dict = Depends(current_user)):
+    return {"items": db.list_approvals(user["id"], status)}
+
+
+@app.post("/api/approvals/{approval_id}/decide")
+def approvals_decide(approval_id: int, body: ApprovalBody, user: dict = Depends(current_user)):
+    return routines.approve(user["id"], approval_id, approve=body.approve)
+
+
+@app.get("/api/undo")
+def undo_list(limit: int = 20, user: dict = Depends(current_user)):
+    return {"items": undo.history(user["id"], max(1, min(limit, 100)))}
+
+
+@app.post("/api/undo/{undo_id}")
+def undo_apply(undo_id: int, user: dict = Depends(current_user)):
+    return undo.undo(user["id"], undo_id)
+
+
+@app.post("/api/undo/last")
+def undo_last(user: dict = Depends(current_user)):
+    return undo.undo_last(user["id"])
+
+
+# ---------------------------------------------------------------------------
+# Integrations
+# ---------------------------------------------------------------------------
+
+@app.get("/api/integrations")
+def integrations_list(user: dict = Depends(current_user)):
+    return {
+        "services": integrations.status(user["id"]),
+        "usage": db.list_integration_usage(user["id"], 30),
+    }
+
+
+@app.post("/api/integrations/{service}/{action}")
+def integrations_run(service: str, action: str, body: IntegrationBody,
+                     user: dict = Depends(current_user)):
+    return integrations.run(user["id"], service, action, body.payload)
+
+
+# ---------------------------------------------------------------------------
+# Remote companion
+# ---------------------------------------------------------------------------
+
+@app.get("/api/companion")
+def companion_status(user: dict = Depends(current_user)):
+    return companion.status(user["id"])
+
+
+@app.post("/api/companion/pair")
+def companion_pair(user: dict = Depends(current_user)):
+    if not companion.configured(user["id"]):
+        return {"ok": False, "status": "needs_setup",
+                "message": "Add a Telegram bot token from @BotFather in Settings first."}
+    return {"ok": True, **companion.pair_code(user["id"])}
+
+
+@app.post("/api/companion/notify")
+def companion_notify(body: CompanionNotifyBody, user: dict = Depends(current_user)):
+    return companion.notify(user["id"], body.text)
+
+
+@app.delete("/api/companion/link")
+def companion_unlink(user: dict = Depends(current_user)):
+    return companion.unlink(user["id"])
+
+
+# ---------------------------------------------------------------------------
+# Local MCP server
+# ---------------------------------------------------------------------------
+
+def _mcp_user(request: Request) -> int:
+    token = request.headers.get("x-gravity-mcp", "") or _bearer(request)
+    user_id = mcp.user_for_token(token)
+    if not user_id:
+        raise HTTPException(status_code=401, detail="Invalid MCP token")
+    return user_id
+
+
+@app.get("/api/mcp/status")
+def mcp_status(user: dict = Depends(current_user)):
+    mcp.ensure_token(user["id"])
+    return mcp.status(user["id"])
+
+
+@app.get("/api/mcp/token")
+def mcp_token(user: dict = Depends(current_user)):
+    return {"token": mcp.ensure_token(user["id"])}
+
+
+@app.post("/api/mcp/token/rotate")
+def mcp_token_rotate(user: dict = Depends(current_user)):
+    return {"ok": True, "token": mcp.rotate_token(user["id"])}
+
+
+@app.get("/api/mcp/tools")
+def mcp_tools(user: dict = Depends(current_user)):
+    return {"tools": mcp.list_tools()}
+
+
+@app.get("/api/mcp/plugin-template")
+def mcp_plugin_template(user: dict = Depends(current_user)):
+    return {"template": mcp.plugin_template()}
+
+
+@app.post("/api/mcp")
+async def mcp_endpoint(request: Request):
+    user_id = _mcp_user(request)
+    try:
+        payload = await request.json()
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail="Invalid JSON-RPC body") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="JSON-RPC body must be an object")
+    # mcp.handle is synchronous and can wait tens of seconds on the browser
+    # bridge; run it off the event loop so WebSocket/HTTP traffic keeps flowing.
+    response = await asyncio.to_thread(mcp.handle, payload, user_id)
+    return JSONResponse(response)
+
+
+# ---------------------------------------------------------------------------
+# Updates, vault and vision
+# ---------------------------------------------------------------------------
+
+@app.get("/api/updates/check")
+def updates_check(force: bool = False, user: dict = Depends(current_user)):
+    return updates.check(user["id"], force=force)
+
+
+@app.get("/api/updates/manifest")
+def updates_manifest():
+    return updates.manifest()
+
+
+@app.get("/api/vault/status")
+def vault_status(user: dict = Depends(current_user)):
+    return vault.status()
+
+
+@app.post("/api/vision/describe")
+def vision_describe(body: VisionBody, user: dict = Depends(current_user)):
+    return vision.understand(user["id"], body.prompt)
+
+
+# ---------------------------------------------------------------------------
 # Downloads + frontend
 # ---------------------------------------------------------------------------
 
@@ -1069,5 +1749,7 @@ if __name__ == "__main__":
     parser.add_argument("--host", default=os.environ.get("HOST", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8000")))
     args = parser.parse_args()
+    # Keep the resolved port visible to helpers that build LAN URLs.
+    os.environ["PORT"] = str(args.port)
     import uvicorn
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")

@@ -289,6 +289,19 @@ ENV_NAMES = {
     "elevenlabs_api_key": "ELEVENLABS_API_KEY",
     "smtp_password": "SMTP_PASSWORD",
     "google_client_secret": "GOOGLE_CLIENT_SECRET",
+    "slack_bot_token": "SLACK_BOT_TOKEN",
+    "slack_webhook_url": "SLACK_WEBHOOK_URL",
+    "discord_webhook_url": "DISCORD_WEBHOOK_URL",
+    "telegram_bot_token": "TELEGRAM_BOT_TOKEN",
+    "notion_token": "NOTION_TOKEN",
+    "github_token": "GITHUB_TOKEN",
+    "jira_token": "JIRA_TOKEN",
+    "linear_token": "LINEAR_TOKEN",
+    "spotify_client_id": "SPOTIFY_CLIENT_ID",
+    "spotify_client_secret": "SPOTIFY_CLIENT_SECRET",
+    "spotify_refresh_token": "SPOTIFY_REFRESH_TOKEN",
+    "spotify_access_token": "SPOTIFY_ACCESS_TOKEN",
+    "companion_telegram_token": "GRAVITY_COMPANION_TELEGRAM_TOKEN",
 }
 
 
@@ -316,6 +329,21 @@ SECRET_KEYS = (
     "elevenlabs_api_key",
     "smtp_password",
     "google_client_secret",
+    # Third-party integrations. Stored in the same encrypted store and never
+    # returned to the browser.
+    "slack_bot_token",
+    "slack_webhook_url",
+    "discord_webhook_url",
+    "telegram_bot_token",
+    "notion_token",
+    "github_token",
+    "jira_token",
+    "linear_token",
+    "spotify_client_id",
+    "spotify_client_secret",
+    "spotify_refresh_token",
+    "spotify_access_token",
+    "companion_telegram_token",
 )
 
 # Encrypted OAuth credentials. Never returned to the browser.

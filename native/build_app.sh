@@ -144,6 +144,13 @@ CONTROLLER_BIN="$APPROOT/backend/macos_controller"
 clang -O2 -Wall "$CONTROLLER_SRC" -o "$CONTROLLER_BIN" \
   -framework ApplicationServices -framework CoreGraphics -framework AppKit
 chmod +x "$CONTROLLER_BIN"
+
+echo "Compiling screen reader (Vision OCR)"
+OCR_SRC="$APPROOT/backend/ocr_helper.m"
+OCR_BIN="$APPROOT/backend/ocr_helper"
+clang -O2 -fobjc-arc "$OCR_SRC" -o "$OCR_BIN" \
+  -framework Foundation -framework AppKit -framework Vision
+chmod +x "$OCR_BIN"
 rm -rf "$APPROOT/backend/__pycache__"
 
 echo "Creating bundled Python environment (this can take a minute)"

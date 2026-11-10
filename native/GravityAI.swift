@@ -21,6 +21,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     private var lastPermissionPayload = ""
     private var notificationsAuthorized = false
 
+    // MARK: - Menu bar + global hotkey + wake word
+
+    private var statusItem: NSStatusItem?
+    private var menuBarMode = false
+    private var hotKeyRef: EventHotKeyRef?
+    private var hotKeyEventHandler: EventHandlerRef?
+    private var wakeWordListening = false
+    private let defaultHotkey: UInt32 = 49   // VK_SPACE
+    private let cmdShiftMask: UInt32 = 0x02000000 | 0x01000000 // cmd | shift
+
     private let speechRecognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
@@ -37,6 +47,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
+        let defaults = UserDefaults.standard
+        menuBarMode = defaults.string(forKey: "gravity.menu_bar_mode") == "on"
         buildMenu()
         buildWindow()
         startServer()
@@ -49,8 +61,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         if let permissionTimer {
             RunLoop.main.add(permissionTimer, forMode: .common)
         }
+        registerGlobalHotkey(defaults.string(forKey: "gravity.global_hotkey") ?? "cmd+shift+space")
+        if menuBarMode {
+            buildStatusItem()
+            window.orderOut(nil)
+        } else {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        if defaults.bool(forKey: "gravity.wake_word_enabled") && defaults.bool(forKey: "gravity.always_listening") {
+            wakeWordListening = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+                self?.startRecognition()
+            }
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
-            let defaults = UserDefaults.standard
             if !defaults.bool(forKey: "gravity.permissionsPrompted") {
                 defaults.set(true, forKey: "gravity.permissionsPrompted")
                 self.requestPermission("microphone", openSettings: false)
@@ -71,6 +96,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     func applicationWillTerminate(_ notification: Notification) {
         permissionTimer?.invalidate()
         stopRecognition()
+        if let hotKeyRef {
+            UnregisterEventHotKey(hotKeyRef)
+        }
+        if let hotKeyEventHandler {
+            RemoveEventHandler(hotKeyEventHandler)
+        }
         if let server, server.isRunning { server.terminate() }
         try? logHandle?.close()
     }
@@ -170,7 +201,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             var addr = sockaddr_in()
             addr.sin_family = sa_family_t(AF_INET)
             addr.sin_port = in_port_t(UInt16(candidate).bigEndian)
-            addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+            addr.sin_addr.s_addr = inet_addr("0.0.0.0")
             var yes: Int32 = 1
             setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
             let result = withUnsafePointer(to: &addr) {
@@ -236,7 +267,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: python)
-        process.arguments = ["server.py", "--host", "127.0.0.1", "--port", "\(port)"]
+        process.arguments = ["server.py", "--host", "0.0.0.0", "--port", "\(port)"]
         process.currentDirectoryURL = appRoot
         var env = ProcessInfo.processInfo.environment
         env["GRAVITY_DATA_DIR"] = dataDirectory.path
@@ -605,6 +636,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             self.requestPermission("accessibility", openSettings: false)
             self.requestPermission("screen", openSettings: false)
         }
+        let defaults = UserDefaults.standard
+        menuBarMode = defaults.string(forKey: "gravity.menu_bar_mode") == "on"
+        if menuBarMode {
+            buildStatusItem()
+        }
+        registerGlobalHotkey(defaults.string(forKey: "gravity.global_hotkey") ?? "cmd+shift+space")
+        if defaults.bool(forKey: "gravity.wake_word_enabled") && defaults.bool(forKey: "gravity.always_listening") {
+            wakeWordListening = true
+        }
     }
 
     private func openSettingsPane(_ pane: String) {
@@ -687,7 +727,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     @objc private func about() {
         NSApp.orderFrontStandardAboutPanel(options: [
             .applicationName: "Gravity AI",
-            .applicationVersion: "3.0",
+            .applicationVersion: "3.2.0",
             .credits: NSAttributedString(string: "Voice in. Real action. Voice out.\nBuilt for the Voice AI Hackathon."),
         ])
     }
@@ -742,6 +782,101 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
     @objc private func goHome() {
         callJS("window.Gravity && window.Gravity.user && document.querySelector('[data-tab=\"command\"]')?.click()")
+    }
+
+    // MARK: - Menu bar item
+
+    private func buildStatusItem() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        guard let item = statusItem, let button = item.button else { return }
+        button.image = NSImage(systemSymbolName: "waveform", accessibilityDescription: "Gravity AI")
+        button.action = #selector(toggleMenuBarWindow)
+        button.target = self
+        item.menu = statusItemMenu()
+    }
+
+    private func statusItemMenu() -> NSMenu {
+        let menu = NSMenu()
+        menu.addItem(withTitle: "Show Gravity AI", action: #selector(showMenuBarWindow), keyEquivalent: "")
+        menu.addItem(withTitle: "Start Listening", action: #selector(startMenuBarListening), keyEquivalent: "")
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Grant macOS Permissions…", action: #selector(grantPermissionsMenu), keyEquivalent: "p")
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Quit Gravity AI", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        return menu
+    }
+
+    @objc private func toggleMenuBarWindow() {
+        if window.isVisible { window.orderOut(nil) } else { showMenuBarWindow() }
+    }
+
+    @objc private func showMenuBarWindow() {
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    @objc private func startMenuBarListening() {
+        showMenuBarWindow()
+        startRecognition()
+    }
+
+    // MARK: - Global hotkey
+
+    private func registerGlobalHotkey(_ spec: String) {
+        let (modifiers, keyCode) = parseHotkey(spec)
+        var hotKeyID = EventHotKeyID()
+        hotKeyID.signature = OSType(0x47726176) // 'Grav'
+        hotKeyID.id = UInt32(1)
+        var ref: EventHotKeyRef?
+        let status = RegisterEventHotKey(keyCode, modifiers, hotKeyID,
+                                         GetEventDispatcherTarget(), 0, &ref)
+        guard status == noErr, let hotKeyRef = ref else {
+            print("[gravity] Could not register global hotkey (status \(status))")
+            return
+        }
+        self.hotKeyRef = hotKeyRef
+
+        var eventType = EventTypeSpec(eventClass: OSType(kEventClassKeyboard),
+                                      eventKind: UInt32(kEventHotKeyPressed))
+        let handler: EventHandlerUPP = { (_, _, userData) -> OSStatus in
+            guard let userData else { return noErr }
+            let delegate = Unmanaged<AppDelegate>.fromOpaque(userData).takeUnretainedValue()
+            delegate.handleGlobalHotkey()
+            return noErr
+        }
+        _ = withUnsafePointer(to: &eventType) { eventPtr in
+            InstallEventHandler(GetEventDispatcherTarget(), handler, 1, eventPtr,
+                                Unmanaged.passUnretained(self).toOpaque(), &hotKeyEventHandler)
+        }
+    }
+
+    private func handleGlobalHotkey() {
+        if menuBarMode { showMenuBarWindow() }
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        startRecognition()
+    }
+
+    /// Parses a short spec like "cmd+shift+space" into Carbon modifier bits and
+    /// a virtual key code. Only the modifiers Gravity needs are supported.
+    private func parseHotkey(_ spec: String) -> (modifiers: UInt32, keyCode: UInt32) {
+        var modifiers: UInt32 = 0
+        var keyCode: UInt32 = defaultHotkey
+        let parts = spec.lowercased().split(separator: "+").map { $0.trimmingCharacters(in: .whitespaces) }
+        for part in parts {
+            switch part {
+            case "cmd", "command": modifiers |= 0x00000008 // cmdKey
+            case "shift":          modifiers |= 0x00000001 // shiftKey
+            case "ctrl", "control":modifiers |= 0x00000002 // controlKey
+            case "alt", "option":  modifiers |= 0x00000004 // optionKey
+            case "space":          keyCode = 49
+            case "return", "enter":keyCode = 36
+            case "tab":            keyCode = 48
+            case "escape", "esc":  keyCode = 53
+            default: break
+            }
+        }
+        return (modifiers, keyCode)
     }
 
     private func presentError(_ title: String, detail: String) {

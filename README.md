@@ -18,8 +18,14 @@ There are no demo records, fabricated screenshots, or fake “sent” emails in 
 | Expenses | ✅ Real | Log, categorise, total, export CSV. Voice or form. |
 | Tasks & reminders | ✅ Real | Due dates, priorities, completion, calendar events. |
 | Grievances | ✅ Real | Numbered tickets with department, priority and status. |
-| Mail | ✅ Real | Sends and drafts through your connected Gmail account, or through SMTP if you have not connected Google. If neither works it stays a draft and says why. |
+| Mail | ✅ Real | Sends and drafts through your connected Gmail account, through SMTP, or through the Gmail session already signed in to your browser (no OAuth needed). A browser send is only reported as sent when Gmail confirms it. |
 | Google Workspace | ✅ Real | Gmail send/draft/search/read, Sheets create/append/read, Docs create/append/read, Drive search, Calendar list/create — all through your own OAuth client. |
+| Browser Gmail / Docs / Sheets | ✅ Real | With no Google OAuth, Gravity opens the real web app in your signed-in browser, fills it with macOS Accessibility, and uses on-screen OCR to click Send and verify the result. |
+| Conversational slot filling | ✅ Real | “Send an email” asks *who to?*, then *what should it say?*, then confirms before acting. Pending state is stored per user in SQLite, so it survives reloads and works with any provider. |
+| Hands-free voice | ✅ Real | Continuous listening with an optional “Hey Gravity” wake word, automatic re-listening after each reply, and barge-in that stops Gravity mid-sentence when you speak. |
+| Background reminders | ✅ Real | A daemon thread checks due tasks and calendar events every 20 seconds, posts real macOS notifications, and marks each item delivered exactly once — even with no browser tab open. |
+| Persistent memory | ✅ Real | Durable facts and preferences in their own table, injected into every conversation. Say “remember that…” or manage them in the Memory page. Delete individual facts or clear all. |
+| Screen OCR | ✅ Real | Apple Vision reads every visible line of text and returns screen coordinates, so Gravity can answer “what does this say?” or click a visible button by label. |
 | Knowledge | ✅ Real | Markdown files per user, indexed and searchable, full JSON export. |
 | Mouse / clicks / drag / scroll | ✅ Real | Compiled CoreGraphics helper, accessibility-gated. |
 | Keyboard typing / shortcuts | ✅ Real | Unicode-aware text entry and key chords via macOS `CGEvent`. |
@@ -28,13 +34,25 @@ There are no demo records, fabricated screenshots, or fake “sent” emails in 
 | YouTube playback | ✅ Real | Resolves the best match and opens it with autoplay — say “play Arijit Singh songs on YouTube”. |
 | Permission status | ✅ Live | The signed app pushes real TCC state to the UI; toggles update without a manual refresh. |
 | Native app | ✅ Built | Swift/AppKit + WKWebView shell, bundled Python server, `.app`, `.dmg` and `.zip`. |
+| Routines | ✅ Real | Saved multi-step automations with natural-language schedules. Scheduled routines wait for your approval unless you turn approval off; each step is a real Gravity tool and runs through the same path as a manual command. |
+| Browser bridge | ✅ Real | A local Chrome extension drives Gmail, Docs, Sheets, Calendar, Drive and WhatsApp inside the profile you are already signed into — no Google OAuth. Attachments come from the local server as base64. |
+| Integrations | ✅ Real | Slack, Discord, Telegram, Notion, GitHub, Jira, Linear, Spotify and Apple Music call their public APIs with your tokens. A missing token reports `needs_setup` with the exact keys to add; results are never faked. |
+| Remote companion | ✅ Real | Pair a Telegram chat with a single-use code. Messages from linked chats run the same real tools as the Mac; every other chat is refused. Proactive messages can be pushed to your phone. |
+| Phone app | ✅ Real | A phone pairs with a one-time code and gets its own revocable token — never the account password. Push-to-talk commands, live activity, approvals, screen peek and lid-closed controls run against the same Mac engine. |
+| Lid-closed mode | ✅ Honest | `caffeinate` blocks idle sleep; a bounded `pmset -a disablesleep 1` window (one admin prompt) keeps the Mac reachable with the lid shut and reverts itself on timeout or below 20% battery. Gravity reports armed only when `pmset` confirms it. |
+| Local MCP server | ✅ Real | The same tool set is exposed over a token-authenticated JSON-RPC endpoint (`/api/mcp`) for MCP clients, plus a local plugin directory. Bound to this Mac only. |
+| Undo | ✅ Real | Reversible actions (tasks, expenses, notes, memories, drafts, local events) can be undone from the Automations page or by voice. Sent emails cannot be undone; Gravity says so instead of pretending. |
+| Vault | ✅ Real | API keys and tokens are sealed at rest with AES-256-GCM via a local key file or `GRAVITY_DB_KEY`; legacy plaintext values still decrypt. |
+| Screen OCR | ✅ Real | Apple Vision reads every visible line of text on every active display, with real global coordinates, so a click on a second monitor lands at real screen points. |
+| Vision | 🔒 Needs account | With a connected ChatGPT account, “describe this screen” sends a screenshot to the vision model for layout, charts and images. Without an account it reports `needs_setup`; plain OCR still works. |
+| Updates | ✅ Honest | Checks a feed you control and links to a download. Gravity never installs silently or claims it can; the build is signed locally and not notarized. |
 
 ### What needs your setup
 
-- **An LLM account connection** (ChatGPT, Gemini via Google, or Claude via Vertex AI) for open-ended reasoning. Ollama also works locally. Without one of these, Gravity falls back to the labelled local rules engine and tells you.
-- **A Google OAuth client** (client ID + secret, not an API key) for Gmail, Sheets, Docs, Drive, Calendar, Gemini via Google and Claude via Vertex AI. Create it in your own Google Cloud project and put it in `~/Library/Application Support/Gravity AI/.env`.
+- **An LLM account connection** (ChatGPT, or Gemini/Claude via a Google Cloud project) for open-ended reasoning. Ollama also works locally. Without one of these, Gravity falls back to the labelled local rules engine and tells you.
+- **Optional: a Google OAuth client** (client ID + secret, not an API key) only if you want native Gmail/Drive/Calendar APIs, Gemini via Google, or Claude via Vertex AI. Gmail, Docs and Sheets work through the browser you are already signed into, with no Google OAuth setup.
 - **A ChatGPT Plus or Pro account** for ChatGPT account sign-in. The plan-use scope must be granted on the consent screen.
-- **SMTP credentials** if you want email without connecting Gmail. Without Gmail or SMTP, mail is honestly saved as a draft.
+- **SMTP credentials** if you want email without connecting Gmail. Without Gmail or SMTP, mail is sent through the Gmail tab already signed in to your browser; if that is unavailable, it stays a draft and says why.
 - **macOS permissions** for desktop control. Nothing is silently granted.
 - **A speech provider credential** — a Gemini via Google account connection, or an existing OpenAI/Gemini key — only if you use the web version in a browser without Web Speech support. The native app uses on-device macOS speech.
 - **ElevenLabs key** only for premium server speech. Optional.
@@ -199,7 +217,77 @@ The LLM receives real tool definitions for Gmail, Sheets, Docs, Drive and Calend
 - **Web (Safari/Chrome):** Web Speech API, live interim transcript.
 - **Fallback:** MediaRecorder uploads to `/api/voice/transcribe`, which uses a Gemini account connection, or an existing OpenAI/Whisper or Gemini key.
 - **Voice out:** set **Settings → Voice out** to *Browser / Mac system voice* or *Server voice*. Native uses `NSSpeechSynthesizer`; server uses `say` or ElevenLabs.
+- **Hands-free:** toggle it on the Command center. Gravity keeps listening, restarts the mic after every reply, and can require the wake phrase “Hey Gravity”. Speaking while Gravity is talking stops the reply immediately (barge-in).
 - `⌥ Space` starts listening anywhere. `⌘K` focuses the command box. `Esc` stops listening.
+
+---
+
+## Real actions beyond the browser
+
+### Routines (Automations page)
+
+A routine is a name plus an ordered list of steps. Each step names a real Gravity tool (`send_email`, `create_doc`, `log_expense`, `check_reminders`, …). You build one in **Automations** or describe it by voice (“every weekday at 8:30am, read my tasks and draft an email”).
+
+- Schedules understand natural language: `every weekday at 8:30am`, `every 2 hours`, `every day`, or an ISO datetime.
+- **Approval-first:** by default a scheduled routine creates a pending approval instead of firing unattended. Approve or reject in Automations or by voice.
+- `dry_run` validates every step before anything executes; `run_now` executes manually.
+- Every run is recorded with its real result, and reversible steps can be undone.
+
+### Browser bridge (Browser bridge page)
+
+When Google OAuth is not installed, Gmail, Docs, Sheets, Calendar, Drive and WhatsApp still work. Gravity installs a small Chrome extension (MV3) that keeps a WebSocket to the local server (`/api/bridge/ws`, with HTTP long-poll as fallback) and performs DOM actions inside your signed-in Chrome profile:
+
+- Gmail: search, inbox, read, draft, send (confirmed), reply, CC/BCC, attachments.
+- Docs / Sheets: create, append, read.
+- Calendar: list, create.
+- Drive: search.
+- WhatsApp Web: send with DOM confirmation.
+
+Commands are delivered at least once and executed at most once: the server re-sends an unacknowledged command every few seconds and the extension dedupes by id, so a suspended service worker can never cause a double send. A whole round-trip is about one second when the page is warm.
+
+The extension only reports `sent=true` after Gmail confirms the send. When the extension is not connected, every action returns `bridge_unavailable` and Gravity explains how to install it — it never pretends. If Chrome is signed out of Google, it returns `needs_sign_in` instead of touching the page.
+
+### Integrations (Integrations page)
+
+Tokens live in the same encrypted vault as everything else and are never returned to the browser:
+
+- Slack: post via webhook or bot token, list channels.
+- Discord / Telegram: post via webhook or bot.
+- Notion: create a page, search.
+- GitHub: create/list issues, comment.
+- Jira: create/search issues (basic auth with API token).
+- Linear: create/list issues via GraphQL.
+- Spotify: search, play/pause/next, currently playing (refreshes its own access token).
+- Apple Music: play/pause/next/previous/now playing via AppleScript (macOS only, no token).
+- WhatsApp: send through the signed-in browser bridge.
+
+A service without the required keys returns `needs_setup` listing exactly what to add in Settings.
+
+### Remote companion (Remote companion page)
+
+Create a bot with Telegram’s @BotFather, paste the token into Settings, and generate a single-use pairing code. Send `/pair CODE` to your bot from any chat. Only that linked chat controls Gravity; all other chats are refused. You can then log expenses, set reminders, draft mail, ask about the screen, run routines, and receive proactive notifications on your phone.
+
+### Phone app + lid-closed mode (Phone page)
+
+Gravity is also a real mobile web app served by your Mac, so the phone talks to the same engine instead of a copy:
+
+1. Start the server so your phone can reach it: `python3 server.py --host 0.0.0.0 --port 8765`.
+2. Open **Phone** in Gravity, press **Show pairing code**, and open the shown address (`http://<your-lan-ip>:8765/m`) on Android.
+3. Type the 6-character code once. The phone receives its own device token — never your account password.
+
+The phone can push-to-talk commands, read the live activity feed (including honest failures), approve or deny pending actions, peek at the screen, and control lid-closed mode. From the Mac you can revoke any phone instantly or pause every phone at once; tokens are stored SHA-256 hashed, so a database copy cannot be replayed.
+
+**Lid closed (“flap down”):** `caffeinate` alone still lets macOS sleep when the lid shuts. **Arm lid-closed** therefore runs a bounded `pmset -a disablesleep 1` window behind one macOS administrator prompt. A detached helper reverts it when the timer ends or the battery drops below 20%, so the Mac is never left permanently configured to ignore the lid. Gravity reports `lid_closed_ready` only when `pmset` actually says `SleepDisabled 1` and the window is still live.
+
+**Honest limits:** Chrome only offers full home-screen installation over HTTPS (or localhost). On plain LAN HTTP the app still runs in a browser tab. Native APK packaging needs the Android SDK (`build_apk.sh` is the scaffold); outside your LAN, put both devices on a private mesh VPN such as Tailscale rather than exposing the port to the internet.
+
+### Local MCP server
+
+`/api/mcp` exposes every Gravity tool (plus local plugins dropped into the plugins folder) as a token-authenticated MCP JSON-RPC server bound to `127.0.0.1`. An MCP client on this Mac can call tools and read the recent activity resource. The per-user token lives in Settings → Browser bridge → Local MCP server.
+
+### Encryption at rest (vault)
+
+API keys, SMTP passwords, OAuth refresh tokens and memory content are sealed with AES-256-GCM using a local `vault.key` (mode 0600) or `GRAVITY_DB_KEY`. Legacy plaintext values still decrypt unchanged, so nothing is lost on upgrade.
 
 ---
 
@@ -301,11 +389,15 @@ What these tests deliberately do **not** claim: they cannot complete a real Goog
 3. **Say the benchmark:** “Spent 250 rupees on lunch and remind me to submit the form on Friday.” Show the two action cards, hear the spoken reply, open **Expenses** and **Tasks**.
 4. **Show media control:** “Play Arijit Singh songs on YouTube.” Gravity resolves the top match, opens the watch page with autoplay, and says what it is playing.
 5. **Show real desktop control:** “Open Notes and type: Gravity was here.” or use **Computer use** to move the pointer, capture a screenshot, copy to clipboard, send a notification.
-6. **Show real mail honesty:** connect Gmail in **Settings → Accounts & connections** and send a real email, or draft one without SMTP/Gmail — it stays a draft and says why.
-7. **Show direct account connections:** point at the Google Workspace, Google Cloud and ChatGPT rows, then use a Gmail search or “what’s on my calendar” to show the connected account doing real work with no API key. A successful account sign-in switches reasoning automatically and the header chip updates.
-8. **Show permissions:** open **Computer use**, point at the “macOS lists this app as **Gravity AI**” banner, click Grant on a missing permission, flip it in System Settings, and watch the status update live when you return.
-9. **Open Activity:** every tool, transcript, source and result is there.
-10. **Open the native app** from the DMG, repeat one voice command, and show the menu option that deep-links to macOS permission panes.
+6. **Show real mail honesty:** say “send an email.” Answer “who to?” with an address, then give the message, then say “send it.” Gravity opens the real Gmail tab already signed in to Chrome, sends it, and only says it was sent after Gmail confirms. Then ask “open it” instead and it leaves the draft for you to press Send.
+7. **Show Docs and Sheets:** say “create a Google doc called demo notes” and “create a Google sheet called demo budget.” Both open the real web app in your signed-in browser and paste the content.
+8. **Show desktop agency:** “what’s on my screen?” returns real OCR text; “click Send” clicks the visible label. Then “remember that I prefer morning meetings,” reload the page, and ask “what do you remember?” to prove durable memory.
+9. **Show hands-free:** turn on Hands-free and the wake word, ask a question, and interrupt Gravity mid-answer by speaking. It stops instantly, listens, and answers the new request.
+10. **Show reminders:** create a reminder due in one minute, close the browser tab, and wait — a real macOS notification fires from the background daemon.
+11. **Show direct account connections:** point at the Google Workspace, Google Cloud and ChatGPT rows, then use a Gmail search or “what’s on my calendar” to show the connected account doing real work with no API key. A successful account sign-in switches reasoning automatically and the header chip updates.
+12. **Show permissions:** open **Computer use**, point at the “macOS lists this app as **Gravity AI**” banner, click Grant on a missing permission, flip it in System Settings, and watch the status update live when you return.
+13. **Open Activity:** every tool, transcript, source and result is there.
+14. **Open the native app** from the DMG, repeat one voice command, and show the menu option that deep-links to macOS permission panes.
 
 ---
 
@@ -324,7 +416,7 @@ What these tests deliberately do **not** claim: they cannot complete a real Goog
 | Voice input unavailable on web | Use Safari/Chrome, or connect Google for Gemini transcription. An existing OpenAI/Gemini key also works. |
 | Provider test fails | Sign in under Settings → Accounts & connections, check the Google Cloud project ID and model, or make sure Ollama is running locally. |
 | Old API key provider still saved | Expected. Gravity ignores legacy keys for reasoning: connect an account, pick Ollama, or stay on the labelled local engine. |
-| “Google client needed” | Add `GRAVITY_GOOGLE_CLIENT_ID` and `GRAVITY_GOOGLE_CLIENT_SECRET` to `~/Library/Application Support/Gravity AI/.env`, then reopen Gravity AI. Use **Open OAuth Credentials (.env)…** in the app menu. |
+| No Google rows in Accounts & connections | Expected when no Google OAuth client is installed. Gmail, Docs and Sheets use the browser you are already signed into; nothing needs configuring. |
 | Google says `redirect_uri_mismatch` | Copy the exact redirect URI shown in Gravity for the current port into the OAuth client's Authorized redirect URIs. |
 | Google says “unverified app” | Expected for a personal OAuth client. Click Advanced → continue, or publish the consent screen. |
 | ChatGPT connection says plan use was not granted | Sign in again and allow ChatGPT plan usage on the consent screen. A chat-only grant cannot call the Responses API. |
@@ -347,6 +439,7 @@ What these tests deliberately do **not** claim: they cannot complete a real Goog
 
 ## Project guides
 
+- [Next feature roadmap](docs/ROADMAP_NEXT.md)
 - [Complete project guide](output/pdf/Gravity_AI_Complete_Project_Guide.pdf)
 - [Contribution report](output/pdf/Gravity_AI_Project_Contribution_Report.pdf)
 - [macOS app, DMG distribution, signing and notarization guide](output/pdf/Gravity_AI_macOS_App_Complete_Guide_and_DMG_Distribution.pdf)

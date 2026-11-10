@@ -153,6 +153,10 @@ class ComputerController:
     def screen_size(self) -> dict:
         return self._run("screen_size", timeout=3)
 
+    def displays(self) -> list[dict]:
+        result = self._run("displays", timeout=3)
+        return result.get("displays") or []
+
     def move_mouse(self, x: float, y: float) -> dict:
         if not self.check_permissions().get("accessibility"):
             return self._need_accessibility()
@@ -190,7 +194,7 @@ class ComputerController:
         return self._run("press_key", key, timeout=5)
 
     # -- Screen -----------------------------------------------------------
-    def screenshot(self) -> dict:
+    def screenshot(self, main: bool = False, display: Optional[int] = None) -> dict:
         if not self.check_permissions().get("screen_recording"):
             return {
                 "status": "permission_required",
@@ -198,10 +202,18 @@ class ComputerController:
                 "message": "Grant Screen Recording to Gravity AI, then take the screenshot again.",
             }
         os.makedirs(SHOT_DIR, exist_ok=True)
-        path = os.path.join(SHOT_DIR, f"screen-{int(time.time() * 1000)}.png")
+        suffix = f"-d{display}" if display else ""
+        path = os.path.join(SHOT_DIR, f"screen-{int(time.time() * 1000)}{suffix}.png")
         try:
-            proc = subprocess.run(["/usr/sbin/screencapture", "-x", "-t", "png", path],
-                                  capture_output=True, text=True, timeout=15)
+            args = ["/usr/sbin/screencapture", "-x", "-t", "png"]
+            if display is not None:
+                # screencapture numbers displays from 1 and follows the same
+                # active-display list the native helper reports.
+                args.extend(["-D", str(int(display))])
+            elif main:
+                args.append("-m")
+            args.append(path)
+            proc = subprocess.run(args, capture_output=True, text=True, timeout=15)
             if proc.returncode != 0 or not os.path.exists(path) or os.path.getsize(path) == 0:
                 return {"status": "error", "message": (proc.stderr or "Screen capture failed").strip()}
             return {"status": "success", "path": path, "size": os.path.getsize(path)}

@@ -80,6 +80,61 @@ async function handleAction(action, el) {
         renderView();
         return;
       }
+      case 'retryLast': {
+        const lastUser = [...G.messages].reverse().find((m) => m.role === 'user');
+        if (lastUser) await sendCommand(lastUser.text, 'text');
+        return;
+      }
+      case 'toggleContinuous': {
+        G.continuous = !G.continuous;
+        localStorage.setItem('gravity.continuous', G.continuous ? 'on' : 'off');
+        if (G.recognition) {
+          try { G.recognition.stop(); } catch (_) { /* noop */ }
+          G.recognition.continuous = G.continuous;
+        }
+        if (G.continuous) {
+          toast('Hands-free on. Say “Hey Gravity” to give a command.');
+          await startListening();
+        } else {
+          stopListening();
+          toast('Hands-free off. Tap the mic when you want to talk.');
+        }
+        renderView();
+        updateChrome();
+        return;
+      }
+      case 'toggleWakeWord': {
+        G.wakeWord = !G.wakeWord;
+        localStorage.setItem('gravity.wakeWord', G.wakeWord ? 'on' : 'off');
+        toast(G.wakeWord ? 'Wake word on — say “Hey Gravity”.' : 'Wake word off — every phrase counts.');
+        renderView();
+        return;
+      }
+      case 'stopSpeaking': {
+        stopSpeakingNow();
+        renderView();
+        return;
+      }
+      case 'refreshReadiness': {
+        await loadReadiness();
+        renderView();
+        return;
+      }
+      case 'deleteMemory': {
+        await api(`/memories/${el.dataset.id}`, { method: 'DELETE' });
+        toast('Forgotten');
+        await loadDashboard();
+        await refreshTab('memory');
+        return;
+      }
+      case 'clearMemories': {
+        if (!confirm('Forget every saved memory for this account?')) return;
+        const result = await api('/memories', { method: 'DELETE' });
+        toast(`${result.deleted || 0} memories removed`);
+        await loadDashboard();
+        await refreshTab('memory');
+        return;
+      }
       case 'connectConnection': {
         const provider = el.dataset.provider || '';
         if (!provider) throw new Error('Unknown account connection.');
@@ -432,6 +487,7 @@ async function handleAction(action, el) {
         return;
       }
       default:
+        if (typeof handleExpansionAction === 'function' && await handleExpansionAction(action, el)) return;
         return;
     }
   } catch (err) {
@@ -506,6 +562,15 @@ async function handleSubmit(event) {
       case 'commandForm': {
         const input = $('#commandInput');
         await sendCommand(input ? input.value : '', 'text');
+        return;
+      }
+      case 'memoryForm': {
+        const body = { content: fieldValue(form, 'content'), tags: fieldValue(form, 'tags') };
+        const result = await api('/memories', { method: 'POST', body });
+        toast(result.item ? 'Memory saved' : 'Memory saved', 'ok');
+        form.reset();
+        await loadDashboard();
+        await refreshTab('memory');
         return;
       }
       case 'expenseForm': {
@@ -690,6 +755,7 @@ async function handleSubmit(event) {
         return;
       }
       default:
+        if (typeof handleExpansionSubmit === 'function' && await handleExpansionSubmit(form)) return;
         return;
     }
   } catch (err) {

@@ -16,8 +16,12 @@ const G = {
   listening: false,
   speaking: false,
   speakOn: localStorage.getItem('gravity.speak') !== 'off',
+  continuous: localStorage.getItem('gravity.continuous') === 'on',
+  wakeWord: localStorage.getItem('gravity.wakeWord') !== 'off',
+  micBlocked: false,
+  listenTimer: null,
   activeTab: 'command',
-  data: { expenses: [], tasks: [], tickets: [], emails: [], notes: [], events: [], activity: [] },
+  data: { expenses: [], tasks: [], tickets: [], emails: [], notes: [], events: [], activity: [], memories: [] },
   serverVoices: [],
   browserVoices: [],
   micPermission: null,
@@ -111,7 +115,7 @@ async function showApp() {
     $('#menuName').textContent = G.user.name || 'Account';
     $('#menuEmail').textContent = G.user.email || '';
   }
-  await Promise.allSettled([loadSettings(), loadPermissions(), loadDashboard(), loadConnections()]);
+  await Promise.allSettled([loadSettings(), loadPermissions(), loadDashboard(), loadConnections(), loadReadiness()]);
   updateChrome();
   if (G.user && !G.user.onboarded) openOnboarding();
   await switchTab('command', false);
@@ -175,12 +179,18 @@ function updateChrome() {
   setBadge('expBadge', counts.expenses_count);
   setBadge('taskBadge', counts.tasks_pending);
   setBadge('ticketBadge', counts.tickets_open);
+  setBadge('memoryBadge', counts.memories_count);
   const clock = $('#clock');
   if (clock) clock.textContent = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
 async function loadDashboard() {
   try { G.dashboard = await api('/dashboard'); } catch (_) { /* surfaced on command view */ }
+}
+
+async function loadReadiness() {
+  try { G.readiness = await api('/system/readiness'); }
+  catch (_) { G.readiness = null; }
 }
 
 async function loadPermissions() {
@@ -256,6 +266,7 @@ async function loadTab(tab) {
     G.dashboard = d;
     G.provider = d.provider;
     G.permissions = d.permissions || G.permissions;
+    await loadReadiness();
   } else if (tab === 'expenses') {
     G.data.expenses = (await api('/expenses')).items || [];
     await loadDashboard();
@@ -272,6 +283,45 @@ async function loadTab(tab) {
   } else if (tab === 'notes') {
     G.data.notes = (await api('/notes')).items || [];
     await loadDashboard();
+  } else if (tab === 'memory') {
+    G.data.memories = (await api('/memories')).items || [];
+    await loadDashboard();
+  } else if (tab === 'automations') {
+    const [data, undoRows] = await Promise.all([api('/routines'), api('/undo')]);
+    const x = expansionData();
+    x.routines = data.routines || [];
+    x.routineRuns = data.runs || [];
+    x.approvals = data.approvals || [];
+    x.scheduler = data.scheduler || {};
+    x.undo = undoRows.items || [];
+    await loadDashboard();
+  } else if (tab === 'integrations') {
+    const [data, settings] = await Promise.all([api('/integrations'), api('/settings')]);
+    const x = expansionData();
+    x.integrations = data;
+    G.settings = settings;
+  } else if (tab === 'bridge') {
+    const [bridgeInfo, mcpInfo, settings, vaultInfo] = await Promise.all([
+      api('/bridge/status'), api('/mcp/status'), api('/settings'), api('/vault/status'),
+    ]);
+    const x = expansionData();
+    x.bridge = bridgeInfo;
+    x.bridgeToken = (bridgeInfo.setup || {}).token || '';
+    x.mcp = mcpInfo;
+    x.vault = vaultInfo;
+    G.settings = settings;
+  } else if (tab === 'companion') {
+    const [companionInfo, settings] = await Promise.all([api('/companion'), api('/settings')]);
+    const x = expansionData();
+    x.companion = companionInfo;
+    x.companionScheduler = { last_error: companionInfo.last_error || '' };
+    G.settings = settings;
+  } else if (tab === 'phone') {
+    const [phoneInfo, keepawakeInfo] = await Promise.all([
+      api('/mobile/devices'), api('/keepawake'),
+    ]);
+    const x = expansionData();
+    x.phone = { ...phoneInfo, keepawake: keepawakeInfo };
   } else if (tab === 'activity') {
     G.data.activity = (await api('/activity')).items || [];
   } else if (tab === 'computer') {
@@ -288,6 +338,7 @@ async function loadTab(tab) {
     G.provider = settings.provider;
     G.serverVoices = voices.voices || [];
     G.permissions = permissions;
+    await loadConnections();
     loadBrowserVoices();
   }
 }
@@ -310,6 +361,52 @@ function loadBrowserVoices() {
   G.browserVoices = speechSynthesis.getVoices() || [];
 }
 
+/* Hands-free mode: wake word, barge-in and automatic re-listening. */
+const WAKE_PATTERNS = [
+  /^(?:hey|hi|ok|okay|yo)\s+gravity[,.!?\s]+/i,
+  /^gravity[,.!?\s]+/i,
+];
+
+function stripWakeWord(text) {
+  const raw = String(text || '').trim();
+  for (const pattern of WAKE_PATTERNS) {
+    if (pattern.test(raw)) return { text: raw.replace(pattern, '').trim(), wake: true };
+  }
+  return { text: raw, wake: false };
+}
+
+function spokenEcho(text) {
+  const heard = String(text || '').toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const spoken = String(G.spokenText || '').toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!heard || !spoken) return false;
+  if (spoken.startsWith(heard.slice(0, Math.min(28, heard.length)))) return true;
+  const tail = heard.split(' ').slice(-5).join(' ');
+  return tail.length > 8 && spoken.includes(tail);
+}
+
+function stopSpeakingNow() {
+  if ('speechSynthesis' in window) speechSynthesis.cancel();
+  const audio = $('#serverAudio');
+  if (audio) { try { audio.pause(); audio.currentTime = 0; } catch (_) { /* noop */ } }
+  if (G.nativeBridge) postNative({ action: 'stopSpeaking' });
+  setSpeaking(false);
+}
+
+function bargeIn(heard) {
+  if (!G.speaking || !String(heard || '').trim()) return;
+  if (spokenEcho(heard)) return;
+  stopSpeakingNow();
+}
+
+function scheduleNextListen(delay = 450) {
+  if (!G.continuous || G.busy || G.micBlocked || !G.user) return;
+  if (G.listenTimer) clearTimeout(G.listenTimer);
+  G.listenTimer = setTimeout(() => {
+    G.listenTimer = null;
+    if (G.continuous && !G.busy && !G.speaking && !G.listening) startListening();
+  }, delay);
+}
+
 function initRecognition() {
   if (G.nativeBridge) {
     G.nativeSpeech = true;
@@ -320,11 +417,12 @@ function initRecognition() {
   const recognition = new SR();
   recognition.lang = navigator.language || 'en-US';
   recognition.interimResults = true;
-  recognition.continuous = false;
+  recognition.continuous = G.continuous;
   recognition.maxAlternatives = 1;
   recognition.onstart = () => {
     G.listening = true;
     G.micPermission = true;
+    G.micBlocked = false;
     renderView();
   };
   recognition.onresult = (event) => {
@@ -335,22 +433,37 @@ function initRecognition() {
       if (event.results[i].isFinal) final += text;
       else interim += text;
     }
+    if (interim || final) bargeIn(final || interim);
     const status = $('#voiceStatus');
     if (status) status.innerHTML = `${H.esc(final || interim || 'Listening…')} <span>· keep speaking</span>`;
     const input = $('#commandInput');
     if (input) input.value = final || interim;
     if (final.trim()) {
-      recognition.stop();
-      sendCommand(final.trim(), 'voice');
+      let heard = final.trim();
+      if (G.continuous) {
+        const parsed = stripWakeWord(heard);
+        if (G.wakeWord && !parsed.wake) {
+          if (status) status.innerHTML = `Hands-free · say “Hey Gravity” to give a command`;
+          recognition.stop();
+          return;
+        }
+        heard = parsed.text;
+        if (!heard) { recognition.stop(); return; }
+      }
+      if (!G.continuous) recognition.stop();
+      sendCommand(heard, 'voice');
     }
   };
   recognition.onerror = (event) => {
     G.listening = false;
     if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
       G.micPermission = false;
+      G.micBlocked = true;
+      G.continuous = false;
+      localStorage.setItem('gravity.continuous', 'off');
       toast('Microphone permission was blocked. Allow it in your browser settings.', 'err');
     } else if (event.error === 'no-speech') {
-      toast('I did not hear anything. Try again.');
+      if (!G.continuous) toast('I did not hear anything. Try again.');
     } else if (event.error !== 'aborted') {
       toast(`Voice input error: ${event.error}`, 'err');
     }
@@ -359,6 +472,7 @@ function initRecognition() {
   recognition.onend = () => {
     G.listening = false;
     renderView();
+    if (G.continuous && !G.busy && !G.speaking) scheduleNextListen(350);
   };
   G.recognition = recognition;
 }
@@ -447,12 +561,14 @@ function setSpeaking(value) {
   G.speaking = value;
   const orb = $('.voice-orb');
   if (orb) orb.classList.toggle('speaking', value);
+  if (!value) scheduleNextListen();
 }
 
 function speak(text) {
   if (!text || !G.speakOn) return;
   const values = (G.settings && G.settings.values) || {};
   if (values.voice_out === 'off') return;
+  G.spokenText = text;
   if (values.voice_engine === 'server') {
     speakServer(text).catch(() => speakBrowser(text));
     return;
@@ -537,6 +653,7 @@ async function sendCommand(text, source = 'text') {
     G.provider = { ...(G.provider || {}), provider: result.provider, label: result.provider_label, model: result.model, ready: result.mode !== 'local' || result.provider === 'local' };
     if (result.spoken_response) speak(result.spoken_response);
     await loadDashboard();
+    await loadReadiness();
     if (['expenses', 'tasks', 'tickets', 'mail', 'notes'].includes(G.activeTab) && G.activeTab !== 'command') {
       /* command view is active; other pages refresh when opened */
     }
@@ -548,6 +665,7 @@ async function sendCommand(text, source = 'text') {
     updateChrome();
     if (G.activeTab === 'command') renderView();
     else switchTab(G.activeTab, false);
+    if (!G.speaking) scheduleNextListen();
   }
 }
 
@@ -595,14 +713,27 @@ function wireChrome() {
   window.GravityNative = {
     onTranscript(text, isFinal) {
       G.micPermission = true;
+      G.listening = !isFinal;
+      if (text && String(text).trim()) bargeIn(text);
       const status = $('#voiceStatus');
       if (status) status.innerHTML = `${H.esc(text || 'Listening…')} <span>· ${isFinal ? 'sending' : 'keep speaking'}</span>`;
       const input = $('#commandInput');
       if (input && !isFinal) input.value = text || '';
       if (isFinal) {
-        G.listening = false;
-        if (text && text.trim()) sendCommand(text.trim(), 'voice');
-        else renderView();
+        let heard = String(text || '').trim();
+        if (G.continuous) {
+          const parsed = stripWakeWord(heard);
+          if (G.wakeWord && !parsed.wake) {
+            if (status) status.innerHTML = `Hands-free · say “Hey Gravity” to give a command`;
+            G.listening = false;
+            renderView();
+            scheduleNextListen(250);
+            return;
+          }
+          heard = parsed.text;
+        }
+        if (heard) sendCommand(heard, 'voice');
+        else { renderView(); scheduleNextListen(250); }
       }
     },
     onError(message) {

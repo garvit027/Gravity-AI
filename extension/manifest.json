@@ -1,0 +1,21 @@
+{
+  "manifest_version": 3,
+  "name": "Gravity AI Bridge",
+  "version": "1.0.0",
+  "description": "Lets the local Gravity assistant drive Gmail, Docs, Sheets, Calendar, Drive and WhatsApp in the browser profile you are already signed into. No OAuth.",
+  "permissions": ["tabs", "storage", "scripting", "alarms"],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*",
+    "https://mail.google.com/*",
+    "https://docs.google.com/*",
+    "https://sheets.google.com/*",
+    "https://calendar.google.com/*",
+    "https://drive.google.com/*",
+    "https://web.whatsapp.com/*"
+  ],
+  "background": { "service_worker": "background.js", "type": "module" },
+  "options_page": "options.html",
+  "action": { "default_popup": "popup.html", "default_title": "Gravity AI Bridge" },
+  "icons": { "128": "icon.svg" }
+}

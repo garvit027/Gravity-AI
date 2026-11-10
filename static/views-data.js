@@ -312,6 +312,44 @@ Views.activity = function activityView() {
   </div>`;
 };
 
+Views.memory = function memoryView() {
+  const items = G.data.memories || [];
+  return `
+  <div>
+    <div class="page-head">
+      <div>
+        <p class="eyebrow">Memory</p>
+        <h1 class="page-title">What Gravity remembers</h1>
+        <p class="page-sub">Durable facts and preferences, stored only for your account. They are injected into every conversation, and you can delete any of them.</p>
+      </div>
+      <button class="btn ghost" data-act="clearMemories" ${items.length ? '' : 'disabled'}>Forget everything</button>
+    </div>
+    <div class="view-grid wide-left">
+      <section class="card list-panel">
+        <div class="list-head"><h3>Memories</h3><span>${items.length}</span></div>
+        ${items.length ? `<div class="list">${items.map((m) => `
+          <div class="row-item" style="align-items:flex-start">
+            <div class="row-main">
+              <b>${H.esc(m.content)}</b>
+              <small>Saved ${H.ago(m.created_at)}${m.tags ? ` · ${H.esc(m.tags)}` : ''}</small>
+            </div>
+            <div class="row-side"><div class="row-actions"><button class="icon-btn" data-act="deleteMemory" data-id="${m.id}" aria-label="Forget memory">×</button></div></div>
+          </div>`).join('')}</div>` : emptyState('Nothing remembered yet', 'Say “remember that I prefer morning meetings” or add a fact here.')}
+      </section>
+      <div class="sticky-panel">
+        <section class="card panel">
+          <div class="panel-head"><div><h3 class="panel-title">Add a memory</h3><p class="panel-sub">Plain sentence. Gravity reads these before every reply.</p></div></div>
+          <form id="memoryForm">
+            <label class="field"><span>Fact or preference</span><textarea name="content" rows="5" required placeholder="I prefer meetings before noon"></textarea></label>
+            <label class="field"><span>Tags</span><input name="tags" placeholder="work, preferences"></label>
+            <button class="btn primary wide" type="submit">Remember this</button>
+          </form>
+        </section>
+      </div>
+    </div>
+  </div>`;
+};
+
 function emptyState(title, text) {
   return `<div class="empty"><div class="empty-orb"></div><b>${H.esc(title)}</b><p>${H.esc(text)}</p></div>`;
 }

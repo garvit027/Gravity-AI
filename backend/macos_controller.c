@@ -132,6 +132,27 @@ static int get_screen_size(void) {
     return 0;
 }
 
+static int list_displays(void) {
+    uint32_t count = 0;
+    if (CGGetActiveDisplayList(0, NULL, &count) != kCGErrorSuccess || count == 0) {
+        printf("{\"displays\": []}\n");
+        return 0;
+    }
+    if (count > 16) count = 16;
+    CGDirectDisplayID ids[16];
+    CGGetActiveDisplayList(count, ids, &count);
+    CGDirectDisplayID main_id = CGMainDisplayID();
+    printf("{\"displays\": [");
+    for (uint32_t i = 0; i < count; i++) {
+        CGRect bounds = CGDisplayBounds(ids[i]);
+        printf("%s{\"index\": %u, \"id\": %u, \"x\": %.0f, \"y\": %.0f, \"width\": %.0f, \"height\": %.0f, \"main\": %s}",
+               i == 0 ? "" : ", ", i + 1, (unsigned)ids[i], bounds.origin.x, bounds.origin.y,
+               bounds.size.width, bounds.size.height, ids[i] == main_id ? "true" : "false");
+    }
+    printf("]}\n");
+    return 0;
+}
+
 static int move_mouse(float x, float y) {
     CGEventRef cur = CGEventCreate(NULL);
     CGPoint start = CGEventGetLocation(cur);
@@ -324,7 +345,7 @@ int main(int argc, char *argv[]) {
         printf("Gravity AI native controller\n"
                "  check_permissions | request_permissions | open_pane <pane>\n"
                "  get_mouse | move_mouse x y | click x y | double_click x y | right_click x y\n"
-               "  drag x1 y1 x2 y2 | scroll n | type <text> | press_key <combo> | screen_size\n");
+               "  drag x1 y1 x2 y2 | scroll n | type <text> | press_key <combo> | screen_size | displays\n");
         return 0;
     }
     const char *cmd = argv[1];
@@ -333,6 +354,7 @@ int main(int argc, char *argv[]) {
     if (strcmp(cmd, "open_pane") == 0 && argc > 2) return open_pane(argv[2]);
     if (strcmp(cmd, "get_mouse") == 0) return get_mouse();
     if (strcmp(cmd, "screen_size") == 0) return get_screen_size();
+    if (strcmp(cmd, "displays") == 0) return list_displays();
     if (strcmp(cmd, "move_mouse") == 0 && argc > 3) return move_mouse(atof(argv[2]), atof(argv[3]));
     if (strcmp(cmd, "click") == 0 && argc > 3) return mouse_click(atof(argv[2]), atof(argv[3]), kCGMouseButtonLeft, 1);
     if (strcmp(cmd, "double_click") == 0 && argc > 3) return mouse_click(atof(argv[2]), atof(argv[3]), kCGMouseButtonLeft, 2);

@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+  <channel>
+    <title>Gravity AI</title>
+    <link>https://gravity.ai/</link>
+    <description>Gravity AI release feed.</description>
+    <language>en</language>
+    <item>
+      <title>Gravity AI 3.2.0</title>
+      <sparkle:version>3.2.0</sparkle:version>
+      <sparkle:shortVersionString>3.2.0</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
+      <description><![CDATA[
+        <h3>Gravity AI 3.2.0</h3>
+        <p>Local build signed with the Gravity AI Local Signing identity. This
+        build is not notarized; right-click and choose Open on first launch.</p>
+        <ul>
+          <li>Phone app: pair an Android phone once and control the Mac from it</li>
+          <li>Lid-closed mode: bounded admin window with a self-reverting helper</li>
+          <li>Push-to-talk, activity feed, approvals and screen peek on the phone</li>
+          <li>Offline command queue with request-id dedupe on the Mac</li>
+          <li>Browser bridge for Gmail, Docs, Sheets, Calendar, Drive and WhatsApp (no Google OAuth)</li>
+          <li>Routines with approval-first scheduling</li>
+          <li>Slack, Discord, Telegram, Notion, GitHub, Jira, Linear, Spotify and Apple Music integrations</li>
+          <li>Remote companion via Telegram</li>
+          <li>Local MCP server and multi-display screen reading</li>
+          <li>WebSocket bridge transport with at-least-once delivery</li>
+          <li>Event-loop fix so long actions never freeze the app</li>
+        </ul>
+      ]]></description>
+      <pubDate>Tue, 10 Nov 2026 00:00:00 GMT</pubDate>
+      <enclosure
+        url="https://downloads.gravity.ai/GravityAI-3.2.0.dmg"
+        sparkle:version="3.2.0"
+        sparkle:shortVersionString="3.2.0"
+        length="32043147"
+        type="application/x-apple-diskimage"/>
+    </item>
+  </channel>
+</rss>

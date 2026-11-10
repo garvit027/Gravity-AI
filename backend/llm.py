@@ -15,6 +15,7 @@ the labelled local engine; the old key is never used for reasoning.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from datetime import datetime, timedelta
@@ -22,7 +23,7 @@ from typing import Any, Optional
 
 import httpx
 
-from backend import db, oauth_google, oauth_openai
+from backend import conversation, db, memory as memory_engine, oauth_google, oauth_openai
 from backend.secrets_store import get_key
 from backend.tools import TOOL_SCHEMAS, ToolContext, execute_tool
 
@@ -219,11 +220,28 @@ def provider_config(user_id: int) -> dict:
 
 def _system_prompt(ctx: ToolContext, config: dict) -> str:
     now = datetime.now().astimezone()
+    try:
+        memories = db.search_memories(ctx.user_id, "", 20)
+    except Exception:  # noqa: BLE001 - a missing table must not break reasoning
+        memories = []
+    memory_text = "\n".join(f"- {item['content']}" for item in memories) or "(nothing saved yet)"
+    try:
+        pending = db.get_pending_action(ctx.user_id)
+    except Exception:  # noqa: BLE001
+        pending = None
+    pending_text = ""
+    if pending:
+        pending_text = (f"\nA pending {pending.get('kind')} action is waiting at stage "
+                        f"'{pending.get('stage')}'. Complete it when the user replies with the missing "
+                        f"detail, or drop it if they change topic.\n")
     return f"""You are Gravity AI, a voice-first assistant running on the user's own Mac.
 
 Current date and time: {now.strftime('%A, %B %d, %Y at %I:%M %p %Z')} (ISO: {now.isoformat(timespec='seconds')}).
 User: {ctx.settings.get('_name', 'the signed-in user')}.
 
+Durable memories about this user:
+{memory_text}
+{pending_text}
 You can take real actions through tools. Those actions change real data and can control the real desktop.
 Rules:
 1. Call tools whenever an action is requested. Never claim something happened unless the tool result says it did.
@@ -237,6 +255,16 @@ Rules:
 9. If a tool fails, say what failed and what the user can do next. Do not hide errors.
 10. Never mention internal tool names or JSON in the final answer.
 11. When the user asks to play a song, artist, playlist or video on YouTube, call play_youtube with a clean search query. Do not just open a search page and do not claim it is playing unless the tool says it opened the video.
+12. When the user says "remember that ...", call remember with the fact. Use list_memories when they ask what you know about them, and forget_memory when they ask you to forget something. Do not save these as notes.
+13. Gmail, Google Docs and Google Sheets work through the user's signed-in browser when OAuth is not connected. A send_email result with sent=true was confirmed by Gmail. If sent=false, say the draft is open and ask the user to press Send. Never upgrade an unconfirmed browser send to "sent".
+14. Use read_screen when the user asks what is on screen or when you need to verify a visual result. Use click_text to click a visible label such as Send.
+15. Background reminders fire automatically. If the user asks about due reminders, call check_reminders.
+16. Slack, Discord, Telegram, Notion, GitHub, Jira, Linear, Spotify, Apple Music and WhatsApp are real integrations. Call run_integration with the service and action. A needs_setup result lists the exact Settings keys still missing; tell the user those keys instead of pretending the action worked.
+17. Routines are saved multi-step automations. Use create_routine when the user describes a repeating workflow, list_routines to inspect them, run_routine to start one, and approve_action only after the user explicitly approves a pending run.
+18. undo_last reverses the most recent reversible local action (task, expense, note, memory, draft or local event). A sent email cannot be undone; say so plainly.
+19. Gmail, Docs, Sheets, Calendar and Drive use the signed-in browser through the Gravity extension when it is connected. If a bridge result says bridge_unavailable, explain that the extension is not connected and point to Settings → Browser bridge.
+20. describe_screen uses the connected ChatGPT vision model for questions about layout, charts or images. Without a connected account it returns needs_setup; use read_screen for plain text instead.
+21. Memory is automatic: durable facts the user states are saved locally. Never invent a memory and never store passwords, tokens or card numbers.
 """
 
 
@@ -272,17 +300,35 @@ async def run_agent(user_id: int, text: str, history: Optional[list[dict]] = Non
         settings["_name"] = user_name
     ctx = ToolContext(user_id=user_id, transcript=text, source=source, settings=settings)
 
+    # Durable facts stated in this turn survive even if the model never asks to
+    # remember them. The store deduplicates, so an explicit remember tool call
+    # afterwards cannot create a second row.
+    try:
+        memory_engine.extract_and_store(user_id, text)
+    except Exception:  # noqa: BLE001 - memory must never break a reply
+        pass
+
     config = provider_config(user_id)
+
+    # Slot filling runs before any model so a short answer like
+    # "alice@example.com" or "send it" always completes the pending action.
+    pending = conversation.handle_pending(ctx, text)
+    if pending:
+        return _final_result(pending["reply"], pending["actions"], config, ctx)
+    started = conversation.maybe_start(ctx, text) or conversation.maybe_start_doc(ctx, text)
+    if started:
+        return _final_result(started["reply"], started["actions"], config, ctx)
+
     if config["provider"] == "local":
-        return _local_agent(ctx, text, history)
+        return await asyncio.to_thread(_local_agent, ctx, text, history)
 
     if config.get("oauth_error"):
-        result = _local_agent(ctx, text, history)
+        result = await asyncio.to_thread(_local_agent, ctx, text, history)
         result["notice"] = f"{config['label']} is not connected, so I used the built-in local intent engine. {config['oauth_error']}"
         return result
 
     if not config["base_url"] or (config["provider"] != "ollama" and not config["api_key"]):
-        result = _local_agent(ctx, text, history)
+        result = await asyncio.to_thread(_local_agent, ctx, text, history)
         result["notice"] = f"{config['label']} is not configured, so I used the built-in local intent engine."
         return result
 
@@ -299,7 +345,7 @@ async def run_agent(user_id: int, text: str, history: Optional[list[dict]] = Non
             return await _run_chatgpt(ctx, text, history, config)
         return await _run_openai(ctx, text, history, config)
     except Exception as exc:  # noqa: BLE001
-        fallback = _local_agent(ctx, text, history)
+        fallback = await asyncio.to_thread(_local_agent, ctx, text, history)
         fallback["notice"] = f"{config['label']} failed ({type(exc).__name__}: {str(exc)[:160]}). Used the local intent engine instead."
         return fallback
 
@@ -349,7 +395,7 @@ async def _run_openai(ctx: ToolContext, text: str, history: Optional[list[dict]]
                         args = json.loads(fn.get("arguments") or "{}")
                     except json.JSONDecodeError:
                         args = {}
-                    result = execute_tool(name, args, ctx)
+                    result = await asyncio.to_thread(execute_tool, name, args, ctx)
                     actions.append(_action(name, args, result))
                     messages.append({
                         "role": "tool",
@@ -408,7 +454,7 @@ async def _run_anthropic(ctx: ToolContext, text: str, history: Optional[list[dic
                 for block in tool_uses:
                     name = block.get("name", "")
                     args = block.get("input") or {}
-                    result = execute_tool(name, args, ctx)
+                    result = await asyncio.to_thread(execute_tool, name, args, ctx)
                     actions.append(_action(name, args, result))
                     results.append({
                         "type": "tool_result",
@@ -469,7 +515,7 @@ async def _run_claude_vertex(ctx: ToolContext, text: str, history: Optional[list
                 for block in tool_uses:
                     name = block.get("name", "")
                     args = block.get("input") or {}
-                    result = execute_tool(name, args, ctx)
+                    result = await asyncio.to_thread(execute_tool, name, args, ctx)
                     actions.append(_action(name, args, result))
                     results.append({
                         "type": "tool_result",
@@ -623,7 +669,7 @@ async def _run_chatgpt(ctx: ToolContext, text: str, history: Optional[list[dict]
                         args = json.loads(call.get("arguments") or "{}")
                     except json.JSONDecodeError:
                         args = {}
-                    result = execute_tool(name, args, ctx)
+                    result = await asyncio.to_thread(execute_tool, name, args, ctx)
                     actions.append(_action(name, args, result))
                     input_items.append({
                         "type": "function_call_output",
@@ -689,7 +735,7 @@ async def _run_gemini(ctx: ToolContext, text: str, history: Optional[list[dict]]
                 for call in calls:
                     name = call.get("name", "")
                     args = call.get("args") or {}
-                    result = execute_tool(name, args, ctx)
+                    result = await asyncio.to_thread(execute_tool, name, args, ctx)
                     actions.append(_action(name, args, result))
                     response_parts.append({
                         "functionResponse": {
@@ -847,7 +893,9 @@ def _local_agent(ctx: ToolContext, text: str, history: Optional[list[dict]] = No
             reply += f" The latest was {rows[0]['title']} for {rows[0]['currency']} {rows[0]['amount']:g}."
         return _final_result(reply, actions, config, ctx)
 
-    if any(phrase in lower for phrase in ["what are my tasks", "my reminders", "pending tasks", "what's due", "what is due"]):
+    if any(phrase in lower for phrase in ["what are my tasks", "my reminders", "pending tasks", "what's due",
+                                          "what is due", "how many tasks", "what tasks", "list my tasks",
+                                          "show my tasks", "my tasks", "task list", "tasks do i have"]):
         tasks = [t for t in db.list_tasks(ctx.user_id) if t["status"] == "pending"]
         if not tasks:
             reply = "You have no pending tasks."
@@ -858,6 +906,28 @@ def _local_agent(ctx: ToolContext, text: str, history: Optional[list[dict]] = No
 
     if any(phrase in lower for phrase in ["system status", "battery", "permissions", "what time is it", "active app"]):
         run("get_system_status", {})
+        return _final_result(" ".join(spoken), actions, config, ctx)
+
+    if any(phrase in lower for phrase in ["what's on my screen", "what is on my screen", "read the screen",
+                                          "read my screen", "what does this say", "read this page",
+                                          "what's this page", "summarize this page", "summarise this page",
+                                          "look at my screen"]):
+        run("read_screen", {})
+        return _final_result(" ".join(spoken), actions, config, ctx)
+
+    if any(phrase in lower for phrase in ["what do you remember", "list memories", "my memories",
+                                          "what do you know about me", "remembered facts"]):
+        run("list_memories", {"query": ""})
+        return _final_result(" ".join(spoken), actions, config, ctx)
+
+    if re.match(r"^(?:please\s+)?forget\s+(?:that\s+|about\s+|the\s+memory\s+)?", lower):
+        query = re.sub(r"^(?:please\s+)?forget\s+(?:that\s+|about\s+|the\s+memory\s+)?", "", text, flags=re.I).strip(" .")
+        run("forget_memory", {"query": query})
+        return _final_result(" ".join(spoken), actions, config, ctx)
+
+    if any(phrase in lower for phrase in ["check reminders", "any reminders due", "reminders due",
+                                          "deliver reminders", "fire reminders"]):
+        run("check_reminders", {})
         return _final_result(" ".join(spoken), actions, config, ctx)
 
     if any(phrase in lower for phrase in ["what do you know about", "search my notes", "find my note"]):
@@ -1054,26 +1124,9 @@ def _local_agent(ctx: ToolContext, text: str, history: Optional[list[dict]] = No
             _want_send = any(w in seg_l for w in ["send", "shoot", "fire off"])
 
             if _want_send:
-                # Try to send via Gmail API / SMTP; if neither is configured,
-                # fall back to opening Gmail compose in the browser (no credentials needed)
-                from backend import tools as _tools, oauth_google as _og
-                _gw_ready = bool(_og.access_token_silent(ctx.user_id, "workspace"))
-                if _gw_ready:
-                    run("send_email", {"to": recipient, "subject": subject, "body": body})
-                else:
-                    # Open Gmail compose URL — user's browser session handles auth
-                    from urllib.parse import quote as _q
-                    compose_url = (
-                        "https://mail.google.com/mail/?view=cm"
-                        f"&to={_q(recipient)}"
-                        f"&su={_q(subject)}"
-                        f"&body={_q(body)}"
-                    )
-                    run("open_url", {"url": compose_url})
-                    spoken.append(
-                        f"Opening Gmail compose window for {recipient}. "
-                        "Review and hit Send in your browser."
-                    )
+                # The tool uses Gmail OAuth, SMTP, or the signed-in browser,
+                # in that order, and reports honestly what actually happened.
+                run("send_email", {"to": recipient, "subject": subject, "body": body})
             else:
                 run("draft_email", {"to": recipient, "subject": subject, "body": body})
             handled = True
@@ -1134,15 +1187,21 @@ def _local_agent(ctx: ToolContext, text: str, history: Optional[list[dict]] = No
                 handled = True
                 continue
 
-        # Note
-        if any(w in seg_l for w in ["remember that", "note that", "take a note", "note down", "save a note",
-                                    "write down", "keep in mind"]):
+        # Note / durable memory
+        if any(w in seg_l for w in ["remember that", "keep in mind", "don't forget that", "dont forget that",
+                                    "note that", "take a note", "note down", "save a note",
+                                    "write down"]):
             content = re.sub(r"^(please\s+)?(remember that|note that|take a note that|take a note|note down that|"
                              r"note down|save a note that|save a note|write down that|write down|keep in mind that|"
-                             r"keep in mind)\s*", "", seg, flags=re.I).strip(" .")
+                             r"keep in mind|don't forget that|dont forget that)\s*", "", seg, flags=re.I).strip(" .")
             if content:
-                title = " ".join(content.split()[:6]).capitalize()
-                run("save_note", {"title": title, "content": content, "tags": "voice"})
+                is_memory = any(w in seg_l for w in ["remember that", "keep in mind", "don't forget that",
+                                                      "dont forget that"])
+                if is_memory:
+                    run("remember", {"content": content, "tags": "voice"})
+                else:
+                    title = " ".join(content.split()[:6]).capitalize()
+                    run("save_note", {"title": title, "content": content, "tags": "voice"})
                 handled = True
                 continue
 

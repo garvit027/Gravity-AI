@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Gravity AI Bridge</title>
+  <style>
+    :root { color-scheme: dark; }
+    body { margin: 0; padding: 32px; font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+           background: #0b0b0d; color: #f4f1ea; }
+    main { max-width: 560px; margin: 0 auto; }
+    h1 { font-size: 22px; margin: 0 0 4px; }
+    p { color: #a8a49c; }
+    label { display: block; margin: 18px 0 6px; font-weight: 600; }
+    input { width: 100%; box-sizing: border-box; padding: 11px 12px; border-radius: 9px;
+            border: 1px solid #333; background: #151518; color: #f4f1ea; font: inherit; }
+    button { margin-top: 18px; padding: 11px 18px; border: 0; border-radius: 9px;
+             background: #ff6b4a; color: #16110f; font-weight: 700; cursor: pointer; }
+    .status { margin-top: 16px; padding: 12px 14px; border-radius: 9px; background: #151518;
+              border: 1px solid #2a2a2e; white-space: pre-wrap; }
+    .ok { color: #7ee2a8; } .bad { color: #ff8a80; }
+    code { background: #1c1c20; padding: 2px 6px; border-radius: 5px; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Gravity AI Bridge</h1>
+  <p>Connects this Chrome profile to the Gravity assistant on this Mac. Gravity uses the account you are already signed into — no Google OAuth.</p>
+  <label for="baseUrl">Gravity server URL</label>
+  <input id="baseUrl" placeholder="http://127.0.0.1:8765">
+  <label for="token">Bridge token</label>
+  <input id="token" placeholder="Paste the token from Gravity → Settings → Browser bridge">
+  <button id="save">Save and test</button>
+  <div id="status" class="status">Not checked yet.</div>
+  <p style="margin-top:24px">Load this folder from <code>chrome://extensions</code> with Developer mode on. Keep Chrome running while using Gmail, Calendar, Drive, Docs, Sheets or WhatsApp commands.</p>
+</main>
+<script src="options.js"></script>
+</body>
+</html>

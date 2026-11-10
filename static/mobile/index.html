@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1" />
+  <meta name="theme-color" content="#07070b" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <link rel="manifest" href="/static/mobile/manifest.webmanifest" />
+  <title>Gravity — your Mac in your pocket</title>
+  <link rel="stylesheet" href="/static/mobile/style.css" />
+</head>
+<body>
+  <div id="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="dot" id="conn-dot"></span>
+        <span class="name">Gravity</span>
+      </div>
+      <span class="pill" id="version-pill">v—</span>
+    </header>
+
+    <main>
+      <!-- Pairing -->
+      <section class="screen active" id="screen-pair">
+        <h1>Pair with your Mac</h1>
+        <p class="muted">On your Mac open <b>Gravity → Settings → Phone</b> and show a code. Type it here once.</p>
+        <label class="field">
+          <span>Server</span>
+          <input id="pair-url" inputmode="url" autocapitalize="off" autocorrect="off" spellcheck="false" />
+        </label>
+        <label class="field">
+          <span>Pairing code</span>
+          <input id="pair-code" inputmode="text" autocapitalize="characters" autocorrect="off" spellcheck="false" placeholder="ABC123" maxlength="7" />
+        </label>
+        <label class="field">
+          <span>Phone name</span>
+          <input id="pair-name" placeholder="Garvit's Pixel" />
+        </label>
+        <button class="primary" id="pair-go">Pair this phone</button>
+        <p class="err" id="pair-err"></p>
+        <p class="hint">No password is stored on the phone. Pairing gives this device its own token you can revoke any time.</p>
+      </section>
+
+      <!-- Talk -->
+      <section class="screen" id="screen-talk">
+        <div class="talk-wrap">
+          <button class="mic" id="mic" aria-label="Hold to talk">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15a3.5 3.5 0 0 0 3.5-3.5V5a3.5 3.5 0 1 0-7 0v6.5A3.5 3.5 0 0 0 12 15Zm6-3.5a6 6 0 0 1-5 5.91V20h2.5a1 1 0 1 1 0 2h-7a1 1 0 1 1 0-2H11v-2.59a6 6 0 0 1-5-5.91 1 1 0 1 1 2 0 4 4 0 0 0 8 0 1 1 0 1 1 2 0Z"/></svg>
+          </button>
+          <p class="mic-label" id="mic-label">Hold to talk</p>
+        </div>
+        <form class="composer" id="composer">
+          <input id="text" placeholder="Or type a command…" autocomplete="off" />
+          <button type="submit" id="send" aria-label="Send">↑</button>
+        </form>
+        <div class="log" id="log"></div>
+      </section>
+
+      <!-- Activity -->
+      <section class="screen" id="screen-activity">
+        <h2>Activity</h2>
+        <p class="muted">Everything your Mac actually did, including honest failures.</p>
+        <button class="ghost" id="refresh-activity">Refresh</button>
+        <ul class="feed" id="feed"></ul>
+        <h2>Waiting for you</h2>
+        <ul class="feed" id="approvals"></ul>
+      </section>
+
+      <!-- Mac -->
+      <section class="screen" id="screen-mac">
+        <h2>Your Mac</h2>
+        <div class="card" id="bridge-card">
+          <div class="row"><span>Browser actions</span><b id="bridge-state">—</b></div>
+          <div class="row"><span>Battery</span><b id="battery">—</b></div>
+          <div class="row"><span>Power</span><b id="power">—</b></div>
+        </div>
+
+        <div class="card">
+          <h3>Lid closed</h3>
+          <p class="muted" id="lid-note">Checking…</p>
+          <div class="row"><span>Sleep disabled</span><b id="lid-disabled">—</b></div>
+          <div class="row"><span>Armed for</span><b id="lid-remaining">—</b></div>
+          <div class="btns">
+            <button class="primary" id="lid-arm">Arm lid-closed</button>
+            <button class="ghost" id="lid-off">Allow sleep</button>
+          </div>
+          <p class="hint">Arming asks for your Mac password once. It releases itself when the timer ends or the battery drops below 20%.</p>
+        </div>
+
+        <div class="card">
+          <h3>Screen peek</h3>
+          <button class="ghost" id="peek">Take a screenshot</button>
+          <img id="peek-img" alt="" hidden />
+        </div>
+      </section>
+
+      <!-- Settings -->
+      <section class="screen" id="screen-settings">
+        <h2>This phone</h2>
+        <div class="card">
+          <div class="row"><span>Account</span><b id="who">—</b></div>
+          <div class="row"><span>Server</span><b id="server">—</b></div>
+          <div class="row"><span>Queued commands</span><b id="queue-count">0</b></div>
+        </div>
+        <div class="card">
+          <label class="row toggle-row"><span>Speak replies out loud</span>
+            <input type="checkbox" id="speak-toggle" checked />
+          </label>
+        </div>
+        <button class="ghost danger" id="unpair">Forget this phone</button>
+        <p class="hint">Forgetting removes the token from this phone. To cut access on the Mac too, revoke it under Settings → Phone.</p>
+        <a class="ghost linky" href="/" id="open-desktop">Open full Gravity on the web</a>
+      </section>
+    </main>
+
+    <nav class="tabs">
+      <button data-screen="talk" class="active">Talk</button>
+      <button data-screen="activity">Activity</button>
+      <button data-screen="mac">Mac</button>
+      <button data-screen="settings">Settings</button>
+    </nav>
+  </div>
+  <script src="/static/mobile/app.js"></script>
+</body>
+</html>

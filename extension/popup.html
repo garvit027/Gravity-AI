@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Gravity AI Bridge</title>
+  <style>
+    :root { color-scheme: dark; }
+    body { margin: 0; padding: 16px; width: 280px; font: 13px/1.45 -apple-system, BlinkMacSystemFont, sans-serif;
+           background: #0b0b0d; color: #f4f1ea; }
+    h1 { font-size: 15px; margin: 0 0 8px; }
+    .row { display: flex; align-items: center; gap: 8px; margin: 6px 0; color: #b9b4ab; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: #555; }
+    .dot.live { background: #7ee2a8; }
+    pre { white-space: pre-wrap; word-break: break-word; background: #151518; border-radius: 8px;
+          padding: 10px; margin: 10px 0 0; font-size: 11px; max-height: 180px; overflow: auto; }
+    button { width: 100%; margin-top: 10px; padding: 8px; border: 0; border-radius: 8px;
+             background: #ff6b4a; color: #16110f; font-weight: 700; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <h1>Gravity AI Bridge</h1>
+  <div class="row"><span class="dot" id="dot"></span><span id="state">Checking…</span></div>
+  <div class="row" id="last"></div>
+  <pre id="result">No action yet.</pre>
+  <button id="options">Open settings</button>
+  <script src="popup.js"></script>
+</body>
+</html>

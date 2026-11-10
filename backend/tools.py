@@ -17,7 +17,9 @@ from urllib.parse import quote_plus
 
 import httpx
 
-from backend import db, google_api, knowledge_store, oauth_google, oauth_openai
+from backend import (bridge, browser_actions, db, google_api, integrations, knowledge_store,
+                     memory as memory_engine, oauth_google, oauth_openai, ocr, undo, updates,
+                     vision, workspace_browser)
 from backend.computer_control import controller
 from backend.secrets_store import get_key
 
@@ -190,8 +192,10 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "send_email",
-            "description": ("Send a real email. Uses the connected Gmail account when available, "
-                            "otherwise the user's SMTP server. If neither is configured it saves a draft."),
+            "description": ("Send a real email. Uses connected Gmail when available, otherwise the user's "
+                            "SMTP server, otherwise the signed-in Gmail session in their browser. A browser "
+                            "send is only reported as sent when Gmail confirms it. Never claims success "
+                            "if it cannot confirm."),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -201,6 +205,83 @@ TOOL_SCHEMAS = [
                 },
                 "required": ["to", "subject", "body"]
             }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "remember",
+            "description": ("Save a durable fact or preference about the user so it is available in "
+                            "future conversations. Use for 'remember that I ...' requests."),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "content": {"type": "string", "description": "The fact or preference to remember"},
+                    "tags": {"type": "string"}
+                },
+                "required": ["content"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "forget_memory",
+            "description": "Delete a saved memory by id, or delete the closest match to a query.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "memory_id": {"type": "integer"},
+                    "query": {"type": "string"}
+                }
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_memories",
+            "description": "List the durable facts and preferences Gravity remembers about the user.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "limit": {"type": "integer"}
+                }
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_screen",
+            "description": ("Capture the screen and read every visible line of text with OCR. Use for "
+                            "'what does this say', 'read this page', or to inspect the result of an action."),
+            "parameters": {"type": "object", "properties": {}}
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "click_text",
+            "description": ("Click visible text on the screen using OCR. Use when a web app has no "
+                            "reliable keyboard shortcut, e.g. clicking a visible 'Send' button."),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "description": "Visible label to click, e.g. Send"},
+                    "button": {"type": "string", "description": "left or right"}
+                },
+                "required": ["text"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "check_reminders",
+            "description": "Deliver any reminders that are due right now and report what fired.",
+            "parameters": {"type": "object", "properties": {}}
         }
     },
     {
@@ -468,12 +549,15 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "create_sheet",
-            "description": "Create a new Google Sheets spreadsheet in the connected Google account.",
+            "description": ("Create a new Google Sheets spreadsheet in the connected Google account, or in "
+                            "the user's signed-in browser when Google OAuth is not connected."),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "title": {"type": "string"},
-                    "sheet_title": {"type": "string"}
+                    "sheet_title": {"type": "string"},
+                    "values": {"type": "array", "items": {"type": "array", "items": {}},
+                               "description": "Optional rows to paste into the new sheet"}
                 },
                 "required": ["title"]
             }
@@ -567,7 +651,7 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "search_drive",
-            "description": "Search the connected Google Drive for files and folders.",
+            "description": "Search Google Drive for files and folders, using the signed-in browser when available.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -578,7 +662,181 @@ TOOL_SCHEMAS = [
             }
         }
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_integration",
+            "description": ("Call a real third-party integration the user has connected: Slack, Discord, Telegram, "
+                            "Notion, GitHub, Jira, Linear, Spotify, Apple Music or WhatsApp. Returns needs_setup "
+                            "with the exact missing keys when a service is not configured."),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "service": {"type": "string", "enum": ["slack", "discord", "telegram", "notion", "github",
+                                                           "jira", "linear", "spotify", "apple_music", "whatsapp"]},
+                    "action": {"type": "string", "description": "For example post_message, create_issue, play, search"},
+                    "payload": {"type": "object", "description": "Action-specific fields such as text, title, channel, query"}
+                },
+                "required": ["service", "action"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "send_whatsapp",
+            "description": "Send a WhatsApp Web message to a contact through the signed-in browser.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "to": {"type": "string", "description": "Contact or group name exactly as it appears in WhatsApp"},
+                    "message": {"type": "string"}
+                },
+                "required": ["to", "message"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_routine",
+            "description": ("Create a saved multi-step automation. Each step is a real Gravity tool call. "
+                            "A schedule can be natural language such as 'every weekday at 8:30am', "
+                            "'every 2 hours' or an ISO datetime. Scheduled routines ask for approval first."),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "schedule": {"type": "string"},
+                    "steps": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {"tool": {"type": "string"}, "args": {"type": "object"}},
+                            "required": ["tool"]
+                        }
+                    }
+                },
+                "required": ["name", "steps"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_routines",
+            "description": "List saved routines, their next run, recent runs and anything waiting for approval.",
+            "parameters": {"type": "object", "properties": {}}
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_routine",
+            "description": "Run a saved routine now by id or name. Runs that need approval return an approval to confirm.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "routine_id": {"type": "integer"},
+                    "name": {"type": "string"},
+                    "approved": {"type": "boolean", "description": "Only true after the user explicitly approved this run"}
+                }
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "delete_routine",
+            "description": "Delete a saved routine by id or name.",
+            "parameters": {
+                "type": "object",
+                "properties": {"routine_id": {"type": "integer"}, "name": {"type": "string"}}
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "approve_action",
+            "description": "Approve or reject the pending routine action. Only call after the user says yes or no.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "approval_id": {"type": "integer"},
+                    "approve": {"type": "boolean"}
+                }
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "undo_last",
+            "description": "Undo the most recent reversible action, such as a task, expense, note, memory, draft or local event.",
+            "parameters": {"type": "object", "properties": {}}
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "bridge_status",
+            "description": "Check whether the Gravity browser extension is connected, and optionally rotate its token.",
+            "parameters": {"type": "object", "properties": {"rotate": {"type": "boolean"}}}
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "mcp_status",
+            "description": "Check the local MCP server, available tools, plugins and its access token.",
+            "parameters": {"type": "object", "properties": {"rotate": {"type": "boolean"}}}
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "companion_pair",
+            "description": "Generate a single-use code to pair a Telegram chat with Gravity for remote control.",
+            "parameters": {"type": "object", "properties": {}}
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "notify_phone",
+            "description": "Send a message to the user's linked Telegram companion chats.",
+            "parameters": {
+                "type": "object",
+                "properties": {"text": {"type": "string"}},
+                "required": ["text"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "check_updates",
+            "description": "Check the configured update feed for a newer Gravity build without installing it.",
+            "parameters": {"type": "object", "properties": {"force": {"type": "boolean"}}}
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "describe_screen",
+            "description": ("Understand the screen with the connected ChatGPT vision model. Use for questions about "
+                            "layout, charts, images or what to do next, not just literal text."),
+            "parameters": {
+                "type": "object",
+                "properties": {"prompt": {"type": "string", "description": "What to answer about the screen"}}
+            }
+        }
+    },
 ]
+
+
+TOOL_NAMES = {schema["function"]["name"] for schema in TOOL_SCHEMAS}
 
 
 # ---------------------------------------------------------------------------
@@ -596,6 +854,11 @@ def execute_tool(name: str, args: dict, ctx: ToolContext) -> dict:
         if not isinstance(result, dict):
             result = {"ok": True, "result": result}
         result.setdefault("ok", False)
+        if result.get("ok"):
+            try:
+                undo.record(ctx.user_id, name, args, result)
+            except Exception:  # noqa: BLE001 - undo bookkeeping must not break the action
+                pass
     except ValueError as exc:
         result = {"ok": False, "message": str(exc)}
     except Exception as exc:  # noqa: BLE001
@@ -668,6 +931,27 @@ def _tool_draft_email(args: dict, ctx: ToolContext) -> dict:
     if isinstance(parsed, dict):
         return parsed
     to, subject, body = parsed
+    cc = str(args.get("cc") or "").strip()
+    bcc = str(args.get("bcc") or "").strip()
+    attachments = args.get("attachments") if isinstance(args.get("attachments"), list) else []
+
+    # Preferred no-OAuth path: the installed extension drives the signed-in
+    # Gmail tab directly. Only fall through when the bridge is unavailable.
+    if workspace_browser.available(ctx.user_id):
+        result = workspace_browser.gmail_draft(ctx.user_id, to, subject, body, cc, bcc, attachments)
+        if result.get("status") not in {"bridge_unavailable", "bridge_disabled"}:
+            row = db.add_email(ctx.user_id, to, subject, body, status="draft", cc=cc, bcc=bcc,
+                               attachments=json.dumps(attachments), provider="gmail_browser")
+            if result.get("ok"):
+                return {
+                    "ok": True, "sent": False, "draft_open": True,
+                    "message": result.get("message") or f"Gmail draft saved for {to}.",
+                    "data": {**row, "bridge": result},
+                    "preview_url": "https://mail.google.com/mail/u/0/#drafts",
+                }
+            return {"ok": False, "sent": False, "message": result.get("message") or "Gmail did not open the draft.",
+                    "data": {**row, "bridge": result}}
+
     if _google_workspace_ready(ctx.user_id):
         try:
             result = google_api.gmail_draft(ctx.user_id, to, subject, body,
@@ -681,8 +965,27 @@ def _tool_draft_email(args: dict, ctx: ToolContext) -> dict:
             }
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "message": f"Gmail rejected the draft: {exc}"}
+
+    # No OAuth and no SMTP: open a real Gmail draft in the user's browser.
+    browser = browser_actions.open_gmail_draft(to, subject, body)
     row = db.add_email(ctx.user_id, to, subject, body, status="draft")
-    return {"ok": True, "message": f"Draft saved for {to}.", "data": row}
+    if browser.get("ok"):
+        return {
+            "ok": True,
+            "sent": False,
+            "draft_open": True,
+            "message": f"Opened a Gmail draft to {to} in your browser. Review it and press Send.",
+            "data": {**row, "browser": browser},
+            "preview_url": browser.get("url", ""),
+        }
+    return {
+        "ok": False,
+        "sent": False,
+        "needs_setup": "google_login" if browser.get("needs_login") else "browser",
+        "message": (browser.get("message") or
+                    "I saved the draft locally, but could not open Gmail in your browser."),
+        "data": row,
+    }
 
 
 def _tool_send_email(args: dict, ctx: ToolContext) -> dict:
@@ -691,6 +994,35 @@ def _tool_send_email(args: dict, ctx: ToolContext) -> dict:
         return parsed
     to, subject, body = parsed
     settings = ctx.settings
+    cc = str(args.get("cc") or "").strip()
+    bcc = str(args.get("bcc") or "").strip()
+    attachments = args.get("attachments") if isinstance(args.get("attachments"), list) else []
+
+    # Preferred no-OAuth path: drive the signed-in Gmail tab through the
+    # extension. The extension only reports sent=true after Gmail confirms it.
+    if workspace_browser.available(ctx.user_id):
+        result = workspace_browser.gmail_send(ctx.user_id, to, subject, body, cc, bcc, attachments)
+        if result.get("status") not in {"bridge_unavailable", "bridge_disabled"}:
+            if result.get("sent") and result.get("confirmed"):
+                row = db.add_email(ctx.user_id, to, subject, body, status="sent", cc=cc, bcc=bcc,
+                                   attachments=json.dumps(attachments), provider="gmail_browser")
+                return {
+                    "ok": True, "sent": True,
+                    "message": result.get("message") or f"Email sent to {to}, and Gmail confirmed it.",
+                    "data": {**row, "bridge": result},
+                    "preview_url": "https://mail.google.com/mail/u/0/#sent",
+                }
+            row = db.add_email(ctx.user_id, to, subject, body, status="draft", cc=cc, bcc=bcc,
+                               attachments=json.dumps(attachments), provider="gmail_browser")
+            return {
+                "ok": bool(result.get("ok")), "sent": False, "draft_open": bool(result.get("draft_open")),
+                "status": result.get("status", "unconfirmed"),
+                "message": result.get("message") or (
+                    f"I filled in the Gmail message to {to} but Gmail did not confirm the send, "
+                    "so I am not claiming it was sent."),
+                "data": {**row, "bridge": result},
+                "preview_url": "https://mail.google.com/mail/u/0/#drafts",
+            }
 
     if _google_workspace_ready(ctx.user_id):
         try:
@@ -714,27 +1046,37 @@ def _tool_send_email(args: dict, ctx: ToolContext) -> dict:
     sender = settings.get("email_from", "").strip() or user
 
     if not (host and user and password and sender):
-        # Neither Gmail API nor SMTP is configured.
-        # Open a Gmail compose URL pre-filled — no credential setup needed.
-        from urllib.parse import quote as _q
-        compose_url = (
-            "https://mail.google.com/mail/?view=cm"
-            f"&to={_q(to)}"
-            f"&su={_q(subject)}"
-            f"&body={_q(body)}"
-        )
-        result = controller.open_url(compose_url)
+        # No OAuth and no SMTP. Use the browser session the user is already
+        # signed into, and only claim success if Gmail confirms it.
+        browser = browser_actions.send_gmail(to, subject, body)
+        if browser.get("sent"):
+            row = db.add_email(ctx.user_id, to, subject, body, status="sent")
+            return {
+                "ok": True,
+                "sent": True,
+                "message": f"Email sent to {to} from your Gmail account, and Gmail confirmed it.",
+                "data": {**row, "browser": browser},
+                "preview_url": "https://mail.google.com/mail/u/0/#sent",
+            }
         row = db.add_email(ctx.user_id, to, subject, body, status="draft")
+        if browser.get("ok"):
+            return {
+                "ok": True,
+                "sent": False,
+                "draft_open": True,
+                "message": (browser.get("message") or
+                            f"I opened Gmail with the message to {to}, but I could not confirm the send. "
+                            "Review it and press Send."),
+                "data": {**row, "browser": browser},
+                "preview_url": browser.get("url", ""),
+            }
         return {
-            "ok": True,
+            "ok": False,
             "sent": False,
-            "opened_compose": True,
-            "message": (
-                f"Opened Gmail compose window for {to}. "
-                "Review the message in your browser and hit Send."
-            ),
+            "status": browser.get("status", "error"),
+            "needs_setup": "google_login" if browser.get("needs_login") else "browser",
+            "message": browser.get("message") or "I could not send through the browser.",
             "data": row,
-            "preview_url": compose_url,
         }
 
     import smtplib
@@ -797,6 +1139,20 @@ def _tool_create_calendar_event(args: dict, ctx: ToolContext) -> dict:
     )
     row = db.add_event(ctx.user_id, title, _iso(start), _iso(end), location, notes, path)
 
+    if workspace_browser.available(ctx.user_id):
+        dates = f"{start.strftime('%Y%m%dT%H%M%S')}/{end.strftime('%Y%m%dT%H%M%S')}"
+        bridged = workspace_browser.calendar_create(ctx.user_id, title, dates, notes, location)
+        if bridged.get("status") not in {"bridge_unavailable", "bridge_disabled"}:
+            return {
+                "ok": bool(bridged.get("ok")),
+                "created": bool(bridged.get("created")),
+                "message": bridged.get("message") or f"Calendar {'confirmed' if bridged.get('created') else 'did not confirm'} '{title}'.",
+                "data": {**row, "bridge": bridged},
+                "file": path,
+                "preview_url": bridged.get("url", ""),
+                "via": "extension",
+            }
+
     google_event = None
     if _google_workspace_ready(ctx.user_id):
         try:
@@ -824,6 +1180,12 @@ def _tool_create_calendar_event(args: dict, ctx: ToolContext) -> dict:
 
 def _tool_list_calendar_events(args: dict, ctx: ToolContext) -> dict:
     limit = max(1, min(int(args.get("limit") or 10), 50))
+    if workspace_browser.available(ctx.user_id):
+        result = workspace_browser.calendar_list(ctx.user_id, limit)
+        if result.get("status") not in {"bridge_unavailable", "bridge_disabled"}:
+            return {"ok": bool(result.get("ok")),
+                    "message": result.get("message") or f"Read {result.get('count', 0)} visible calendar event(s).",
+                    "data": result.get("events") or [], "via": "extension"}
     if _google_workspace_ready(ctx.user_id):
         try:
             rows = google_api.calendar_list(ctx.user_id, limit=limit)
@@ -1008,6 +1370,113 @@ def _tool_run_shortcut(args: dict, ctx: ToolContext) -> dict:
             "data": result}
 
 
+def _tool_remember(args: dict, ctx: ToolContext) -> dict:
+    content = str(args.get("content") or "").strip()
+    if not content:
+        return {"ok": False, "message": "There was nothing to remember."}
+    row = db.add_memory(ctx.user_id, content, str(args.get("tags") or ""))
+    return {"ok": True, "message": f"I'll remember that: {content}", "data": row}
+
+
+def _tool_forget_memory(args: dict, ctx: ToolContext) -> dict:
+    memory_id = args.get("memory_id")
+    if memory_id:
+        row = db.delete_memory(ctx.user_id, int(memory_id))
+        if not row:
+            return {"ok": False, "message": "I could not find that memory."}
+        return {"ok": True, "message": f"Forgotten: {row['content']}", "data": row}
+    query = str(args.get("query") or "").strip()
+    if not query:
+        return {"ok": False, "message": "Tell me which memory to forget."}
+    matches = db.search_memories(ctx.user_id, query, limit=1)
+    if not matches:
+        return {"ok": False, "message": f"I don't have a memory matching '{query}'."}
+    row = db.delete_memory(ctx.user_id, int(matches[0]["id"]))
+    return {"ok": bool(row), "message": f"Forgotten: {matches[0]['content']}" if row else "Could not forget that.",
+            "data": row or {}}
+
+
+def _tool_list_memories(args: dict, ctx: ToolContext) -> dict:
+    query = str(args.get("query") or "").strip()
+    rows = db.search_memories(ctx.user_id, query, int(args.get("limit") or 20))
+    if not rows:
+        return {"ok": True, "message": "I have not been asked to remember anything yet.", "data": []}
+    summary = "; ".join(row["content"] for row in rows[:5])
+    return {"ok": True, "message": f"I remember {len(rows)} thing(s): {summary}", "data": rows}
+
+
+def _tool_read_screen(args: dict, ctx: ToolContext) -> dict:
+    result = vision.read_all()
+    if result.get("status") != "success":
+        # A single-display fallback keeps behaviour working on older Macs.
+        result = ocr.read_screen()
+        if result.get("status") != "success":
+            return {"ok": False, "status": result.get("status", "error"),
+                    "message": result.get("message", "Could not read the screen."), "data": result}
+    text = result.get("text", "")
+    lines = result.get("lines") or []
+    data = {
+        "text": text[:12000],
+        "lines": lines[:200],
+        "line_count": len(lines),
+        "screenshot": (result.get("screens") or [{}])[0].get("screenshot") if result.get("screens") else result.get("screenshot", ""),
+        "displays": result.get("displays") or ([result.get("display")] if result.get("display") else []),
+        "screen": result.get("screen", {}),
+    }
+    if not text.strip():
+        return {"ok": True, "message": "The screen is visible, but I could not read any text on it.", "data": data,
+                "preview_url": "/api/computer/screenshot"}
+    preview = text.strip().splitlines()[0][:120]
+    count = len(data["displays"]) or 1
+    suffix = f" across {count} displays" if count > 1 else ""
+    return {"ok": True, "message": f"I read the screen{suffix}. It starts with: {preview}", "data": data,
+            "preview_url": "/api/computer/screenshot"}
+
+
+def _tool_click_text(args: dict, ctx: ToolContext) -> dict:
+    needle = str(args.get("text") or "").strip()
+    if not needle:
+        return {"ok": False, "message": "Tell me what visible text to click."}
+    result = vision.click_text(needle, str(args.get("button") or "left"))
+    if result.get("status") == "not_found":
+        fallback = ocr.click_text(needle, str(args.get("button") or "left"))
+        if fallback.get("status") != "not_found":
+            result = fallback
+    if result.get("status") == "not_found":
+        return {"ok": False, "message": result.get("message", f"I could not see '{needle}'."), "data": result}
+    ok = result.get("status") == "success"
+    return {"ok": ok, "status": result.get("status", "error"),
+            "message": (f"Clicked '{result.get('matched', {}).get('text', needle)}' on screen." if ok
+                        else result.get("message", "The click failed.")),
+            "data": result}
+
+
+def _tool_describe_screen(args: dict, ctx: ToolContext) -> dict:
+    prompt = str(args.get("prompt") or args.get("question") or "").strip()
+    result = vision.understand(ctx.user_id, prompt)
+    return {
+        "ok": bool(result.get("ok")),
+        "status": result.get("status"),
+        "message": result.get("message") or "I could not describe the screen.",
+        "data": {key: value for key, value in result.items() if key != "message"},
+        "preview_url": "/api/computer/screenshot",
+    }
+
+
+def _tool_check_reminders(args: dict, ctx: ToolContext) -> dict:
+    from backend.reminders import scheduler
+    fired = scheduler.run_once()
+    if not fired:
+        return {"ok": True, "message": "Nothing is due right now.", "data": []}
+    names = ", ".join(item["title"] for item in fired[:4])
+    return {"ok": True, "message": f"Delivered {len(fired)} reminder(s): {names}.", "data": fired}
+
+
+def _tool_browser_status(args: dict, ctx: ToolContext) -> dict:
+    data = browser_actions.browser_status()
+    return {"ok": True, "message": f"Browser automation is ready in {data.get('browser')}.", "data": data}
+
+
 def _tool_get_system_status(args: dict, ctx: ToolContext) -> dict:
     import shutil
     usage = shutil.disk_usage(os.path.expanduser("~"))
@@ -1114,31 +1583,102 @@ def _require_google(ctx: ToolContext, feature: str) -> dict:
         return {}
     return {
         "ok": False,
-        "needs_setup": "google",
-        "message": f"Connect Google Workspace in Settings → Connections to use {feature}.",
+        "needs_setup": "browser_bridge",
+        "message": (f"To use {feature}, connect the Gravity browser extension in Settings → Browser bridge "
+                    "(it uses the Google account you are already signed into), or connect Google Workspace."),
     }
 
 
-def _tool_create_sheet(args: dict, ctx: ToolContext) -> dict:
-    blocked = _require_google(ctx, "Google Sheets")
+def _tool_search_gmail(args: dict, ctx: ToolContext) -> dict:
+    query = str(args.get("query") or "").strip()
+    limit = int(args.get("limit") or 5)
+    if workspace_browser.available(ctx.user_id):
+        result = workspace_browser.gmail_search(ctx.user_id, query, limit)
+        if result.get("status") not in {"bridge_unavailable", "bridge_disabled"}:
+            rows = result.get("messages") or []
+            return {"ok": bool(result.get("ok")), "count": len(rows),
+                    "message": (f"Found {len(rows)} Gmail message(s) for '{query or 'inbox'}'."
+                                if result.get("ok") else result.get("message") or "Gmail search failed."),
+                    "data": rows, "via": "extension"}
+    blocked = _require_google(ctx, "Gmail")
     if blocked:
         return blocked
+    try:
+        rows = google_api.gmail_search(ctx.user_id, query, limit)
+        return {"ok": True, "message": f"Found {len(rows)} Gmail message(s) for '{query}'.", "data": rows}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "message": f"Gmail search failed: {exc}"}
+
+
+def _tool_read_gmail(args: dict, ctx: ToolContext) -> dict:
+    message_id = str(args.get("message_id") or args.get("thread_id") or "").strip()
+    if workspace_browser.available(ctx.user_id):
+        result = workspace_browser.gmail_read(ctx.user_id, message_id, int(args.get("index") or 0))
+        if result.get("status") not in {"bridge_unavailable", "bridge_disabled"}:
+            return {"ok": bool(result.get("ok")), "data": result,
+                    "message": (f"Read Gmail thread '{result.get('subject')}'." if result.get("ok")
+                                else result.get("message") or "Could not read that thread."),
+                    "via": "extension"}
+    blocked = _require_google(ctx, "Gmail")
+    if blocked:
+        return blocked
+    if not message_id:
+        return {"ok": False, "message": "A Gmail message id is required."}
+    try:
+        row = google_api.gmail_read(ctx.user_id, message_id)
+        return {"ok": True, "message": f"Read Gmail message '{row['subject']}'.", "data": row}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "message": f"Could not read the message: {exc}"}
+
+
+def _tool_create_sheet(args: dict, ctx: ToolContext) -> dict:
     title = str(args.get("title") or "").strip()
     if not title:
         return {"ok": False, "message": "Spreadsheet title is required."}
-    try:
-        result = google_api.sheets_create(ctx.user_id, title, str(args.get("sheet_title") or "Sheet1"))
-        return {"ok": True, "message": f"Created the Google Sheet '{result['title']}'.", "data": result,
-                "preview_url": result.get("url", "")}
-    except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "message": f"Could not create the sheet: {exc}"}
+    values = args.get("values")
+    if workspace_browser.available(ctx.user_id):
+        result = workspace_browser.sheets_create(ctx.user_id, title, values if isinstance(values, list) else None)
+        if result.get("status") not in {"bridge_unavailable", "bridge_disabled"}:
+            return {"ok": bool(result.get("ok")), "created": bool(result.get("created")),
+                    "message": result.get("message") or f"Created the Google Sheet '{title}'.",
+                    "data": result, "preview_url": result.get("url", ""), "via": "extension"}
+    if _google_workspace_ready(ctx.user_id):
+        try:
+            result = google_api.sheets_create(ctx.user_id, title, str(args.get("sheet_title") or "Sheet1"))
+            return {"ok": True, "message": f"Created the Google Sheet '{result['title']}'.", "data": result,
+                    "preview_url": result.get("url", "")}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "message": f"Could not create the sheet: {exc}"}
+
+    # No Google OAuth: create the spreadsheet in the user's signed-in browser.
+    browser = browser_actions.create_sheet(title, values if isinstance(values, list) else None)
+    if browser.get("ok"):
+        return {
+            "ok": True,
+            "created": True,
+            "message": browser.get("message", f"Created the Google Sheet '{title}' in your browser."),
+            "data": browser,
+            "preview_url": browser.get("url", ""),
+        }
+    return {
+        "ok": False,
+        "needs_setup": "google_login" if browser.get("needs_login") else "browser",
+        "message": browser.get("message") or "I could not create the spreadsheet in your browser.",
+        "data": browser,
+    }
 
 
 def _tool_read_sheet(args: dict, ctx: ToolContext) -> dict:
+    spreadsheet_id = str(args.get("spreadsheet_id") or ctx.settings.get("google_sheet_id") or "").strip()
+    if workspace_browser.available(ctx.user_id):
+        result = workspace_browser.sheets_read(ctx.user_id, spreadsheet_id)
+        if result.get("status") not in {"bridge_unavailable", "bridge_disabled"}:
+            return {"ok": bool(result.get("ok")),
+                    "message": result.get("message") or f"Read {result.get('cell_count', 0)} cell(s) from Google Sheets.",
+                    "data": result, "via": "extension"}
     blocked = _require_google(ctx, "Google Sheets")
     if blocked:
         return blocked
-    spreadsheet_id = str(args.get("spreadsheet_id") or ctx.settings.get("google_sheet_id") or "").strip()
     if not spreadsheet_id:
         return {"ok": False, "message": "A spreadsheet ID is required."}
     try:
@@ -1149,53 +1689,55 @@ def _tool_read_sheet(args: dict, ctx: ToolContext) -> dict:
         return {"ok": False, "message": f"Could not read the sheet: {exc}"}
 
 
-def _tool_search_gmail(args: dict, ctx: ToolContext) -> dict:
-    blocked = _require_google(ctx, "Gmail")
-    if blocked:
-        return blocked
-    query = str(args.get("query") or "").strip()
-    try:
-        rows = google_api.gmail_search(ctx.user_id, query, int(args.get("limit") or 5))
-        return {"ok": True, "message": f"Found {len(rows)} Gmail message(s) for '{query}'.", "data": rows}
-    except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "message": f"Gmail search failed: {exc}"}
-
-
-def _tool_read_gmail(args: dict, ctx: ToolContext) -> dict:
-    blocked = _require_google(ctx, "Gmail")
-    if blocked:
-        return blocked
-    message_id = str(args.get("message_id") or "").strip()
-    if not message_id:
-        return {"ok": False, "message": "A Gmail message id is required."}
-    try:
-        row = google_api.gmail_read(ctx.user_id, message_id)
-        return {"ok": True, "message": f"Read Gmail message '{row['subject']}'.", "data": row}
-    except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "message": f"Could not read the message: {exc}"}
-
-
 def _tool_create_doc(args: dict, ctx: ToolContext) -> dict:
-    blocked = _require_google(ctx, "Google Docs")
-    if blocked:
-        return blocked
     title = str(args.get("title") or "").strip()
     if not title:
         return {"ok": False, "message": "Document title is required."}
-    try:
-        result = google_api.docs_create(ctx.user_id, title, str(args.get("text") or ""))
-        return {"ok": True, "message": f"Created the Google Doc '{result['title']}'.", "data": result,
-                "preview_url": result.get("url", "")}
-    except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "message": f"Could not create the document: {exc}"}
+    text = str(args.get("text") or "")
+    if workspace_browser.available(ctx.user_id):
+        result = workspace_browser.docs_create(ctx.user_id, title, text)
+        if result.get("status") not in {"bridge_unavailable", "bridge_disabled"}:
+            return {"ok": bool(result.get("ok")), "created": bool(result.get("created")),
+                    "message": result.get("message") or f"Created the Google Doc '{title}'.",
+                    "data": result, "preview_url": result.get("url", ""), "via": "extension"}
+    if _google_workspace_ready(ctx.user_id):
+        try:
+            result = google_api.docs_create(ctx.user_id, title, text)
+            return {"ok": True, "message": f"Created the Google Doc '{result['title']}'.", "data": result,
+                    "preview_url": result.get("url", "")}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "message": f"Could not create the document: {exc}"}
+
+    # No Google OAuth: create the document in the user's signed-in browser.
+    browser = browser_actions.create_doc(title, text)
+    if browser.get("ok"):
+        return {
+            "ok": True,
+            "created": True,
+            "message": browser.get("message", f"Created the Google Doc '{title}' in your browser."),
+            "data": browser,
+            "preview_url": browser.get("url", ""),
+        }
+    return {
+        "ok": False,
+        "needs_setup": "google_login" if browser.get("needs_login") else "browser",
+        "message": browser.get("message") or "I could not create the document in your browser.",
+        "data": browser,
+    }
 
 
 def _tool_append_to_doc(args: dict, ctx: ToolContext) -> dict:
+    document_id = str(args.get("document_id") or "").strip()
+    text = str(args.get("text") or "").strip()
+    if workspace_browser.available(ctx.user_id):
+        result = workspace_browser.docs_append(ctx.user_id, text, document_id)
+        if result.get("status") not in {"bridge_unavailable", "bridge_disabled"}:
+            return {"ok": bool(result.get("ok")), "message": result.get("message") or "Appended text to the Google Doc.",
+                    "data": result, "via": "extension",
+                    "preview_url": (f"https://docs.google.com/document/d/{document_id}/edit" if document_id else "")}
     blocked = _require_google(ctx, "Google Docs")
     if blocked:
         return blocked
-    document_id = str(args.get("document_id") or "").strip()
-    text = str(args.get("text") or "").strip()
     if not document_id or not text:
         return {"ok": False, "message": "A document id and text are required."}
     try:
@@ -1207,10 +1749,15 @@ def _tool_append_to_doc(args: dict, ctx: ToolContext) -> dict:
 
 
 def _tool_read_doc(args: dict, ctx: ToolContext) -> dict:
+    document_id = str(args.get("document_id") or "").strip()
+    if workspace_browser.available(ctx.user_id):
+        result = workspace_browser.docs_read(ctx.user_id, document_id)
+        if result.get("status") not in {"bridge_unavailable", "bridge_disabled"}:
+            return {"ok": bool(result.get("ok")), "message": result.get("message") or "Read the Google Doc.",
+                    "data": result, "via": "extension"}
     blocked = _require_google(ctx, "Google Docs")
     if blocked:
         return blocked
-    document_id = str(args.get("document_id") or "").strip()
     if not document_id:
         return {"ok": False, "message": "A document id is required."}
     try:
@@ -1221,12 +1768,187 @@ def _tool_read_doc(args: dict, ctx: ToolContext) -> dict:
 
 
 def _tool_search_drive(args: dict, ctx: ToolContext) -> dict:
+    query = str(args.get("query") or "").strip()
+    limit = int(args.get("limit") or 10)
+    if workspace_browser.available(ctx.user_id):
+        result = workspace_browser.drive_search(ctx.user_id, query, limit)
+        if result.get("status") not in {"bridge_unavailable", "bridge_disabled"}:
+            return {"ok": bool(result.get("ok")),
+                    "message": result.get("message") or f"Found {result.get('count', 0)} Drive file(s).",
+                    "data": result.get("files") or [], "via": "extension"}
     blocked = _require_google(ctx, "Google Drive")
     if blocked:
         return blocked
-    query = str(args.get("query") or "").strip()
     try:
-        rows = google_api.drive_search(ctx.user_id, query, int(args.get("limit") or 10))
+        rows = google_api.drive_search(ctx.user_id, query, limit)
         return {"ok": True, "message": f"Found {len(rows)} Drive file(s).", "data": rows}
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "message": f"Drive search failed: {exc}"}
+
+
+# ---------------------------------------------------------------------------
+# Expansion tools: integrations, routines, approvals, undo and remote control
+# ---------------------------------------------------------------------------
+
+def _integration_payload(args: dict) -> dict:
+    payload = args.get("payload")
+    if isinstance(payload, dict):
+        return payload
+    return {key: value for key, value in args.items()
+            if key not in {"service", "action"} and value not in (None, "")}
+
+
+def _tool_run_integration(args: dict, ctx: ToolContext) -> dict:
+    service = str(args.get("service") or "").strip().lower()
+    action = str(args.get("action") or "").strip().lower()
+    if not service or not action:
+        return {"ok": False, "message": "An integration service and action are required."}
+    return integrations.run(ctx.user_id, service, action, _integration_payload(args))
+
+
+def _tool_create_routine(args: dict, ctx: ToolContext) -> dict:
+    from backend import routines
+
+    name = str(args.get("name") or "").strip()
+    steps = args.get("steps")
+    if not isinstance(steps, list) or not steps:
+        if args.get("tool"):
+            steps = [{"tool": args.get("tool"), "args": args.get("args") or {}}]
+        else:
+            return {"ok": False, "message": "A routine needs at least one step."}
+    schedule = str(args.get("schedule") or "").strip()
+    try:
+        routine = routines.create(ctx.user_id, name or "Untitled routine", steps, schedule)
+    except ValueError as exc:
+        return {"ok": False, "message": str(exc)}
+    return {
+        "ok": True,
+        "message": (f"Created '{routine['name']}' with {len(routine['steps'])} step(s)"
+                    + (f", {routines.describe(schedule)}." if schedule else ", manual only.")),
+        "data": routine,
+        "next_run": routine.get("next_run"),
+    }
+
+
+def _tool_list_routines(args: dict, ctx: ToolContext) -> dict:
+    from backend import routines
+
+    data = routines.list_with_runs(ctx.user_id)
+    pending = data["approvals"]
+    return {
+        "ok": True,
+        "message": (f"{len(data['routines'])} routine(s), {len(pending)} pending approval(s), "
+                    f"{len(data['runs'])} recent run(s)."),
+        "data": data,
+    }
+
+
+def _tool_run_routine(args: dict, ctx: ToolContext) -> dict:
+    from backend import routines
+
+    routine_id = args.get("routine_id")
+    if not routine_id:
+        name = str(args.get("name") or "").strip().lower()
+        matches = [item for item in db.list_routines(ctx.user_id) if item["name"].lower() == name]
+        if not matches:
+            return {"ok": False, "message": f"I could not find a routine named '{args.get('name')}'."}
+        routine_id = matches[0]["id"]
+    return routines.run_now(ctx.user_id, int(routine_id), approved=bool(args.get("approved")))
+
+
+def _tool_delete_routine(args: dict, ctx: ToolContext) -> dict:
+    routine_id = int(args.get("routine_id") or 0)
+    if not routine_id:
+        name = str(args.get("name") or "").strip().lower()
+        matches = [item for item in db.list_routines(ctx.user_id) if item["name"].lower() == name]
+        if matches:
+            routine_id = matches[0]["id"]
+    if not routine_id:
+        return {"ok": False, "message": "Tell me which routine to delete."}
+    ok = db.delete_routine(ctx.user_id, routine_id)
+    return {"ok": ok, "message": "Deleted the routine." if ok else "I could not find that routine."}
+
+
+def _tool_approve_action(args: dict, ctx: ToolContext) -> dict:
+    from backend import routines
+
+    approval_id = args.get("approval_id")
+    if not approval_id:
+        pending = db.list_approvals(ctx.user_id, "pending")
+        if not pending:
+            return {"ok": False, "message": "There is nothing waiting for approval."}
+        approval_id = pending[0]["id"]
+    approve = args.get("approve")
+    approve = True if approve is None else bool(approve)
+    return routines.approve(ctx.user_id, int(approval_id), approve=approve)
+
+
+def _tool_undo_last(args: dict, ctx: ToolContext) -> dict:
+    return undo.undo_last(ctx.user_id)
+
+
+def _tool_bridge_status(args: dict, ctx: ToolContext) -> dict:
+    if args.get("rotate"):
+        bridge.rotate_token(ctx.user_id)
+    data = bridge.status(ctx.user_id)
+    bridge.ensure_token(ctx.user_id)
+    data.update(bridge.status(ctx.user_id))
+    return {
+        "ok": True,
+        "message": (f"The browser extension is connected. {len(data['capabilities'])} page actions available."
+                    if data.get("connected") else
+                    "The browser extension is not connected yet. Install it from the extension folder and paste "
+                    "the bridge token from Settings → Browser bridge."),
+        "data": data,
+    }
+
+
+def _tool_mcp_status(args: dict, ctx: ToolContext) -> dict:
+    from backend import mcp
+
+    if args.get("rotate"):
+        mcp.rotate_token(ctx.user_id)
+    else:
+        mcp.ensure_token(ctx.user_id)
+    data = mcp.status(ctx.user_id)
+    return {
+        "ok": True,
+        "message": f"The local MCP server exposes {data['tools']} tool(s) at {data['url']}.",
+        "data": data,
+    }
+
+
+def _tool_companion_pair(args: dict, ctx: ToolContext) -> dict:
+    from backend import companion
+
+    if not companion.configured(ctx.user_id):
+        return {"ok": False, "status": "needs_setup",
+                "message": "Add a Telegram bot token in Settings → Remote companion first."}
+    code = companion.pair_code(ctx.user_id)
+    return {"ok": True, "message": code["message"], "data": code}
+
+
+def _tool_notify_phone(args: dict, ctx: ToolContext) -> dict:
+    from backend import companion
+
+    text = str(args.get("text") or args.get("message") or "").strip()
+    if not text:
+        return {"ok": False, "message": "There is no message to send to your phone."}
+    return companion.notify(ctx.user_id, text)
+
+
+def _tool_check_updates(args: dict, ctx: ToolContext) -> dict:
+    data = updates.check(ctx.user_id, force=bool(args.get("force")))
+    return {"ok": data.get("status") != "feed_error", "message": data.get("message", ""), "data": data}
+
+
+def _tool_send_whatsapp(args: dict, ctx: ToolContext) -> dict:
+    to = str(args.get("to") or args.get("contact") or "").strip()
+    message = str(args.get("message") or "").strip()
+    if not to or not message:
+        return {"ok": False, "message": "A WhatsApp contact and message are required."}
+    return integrations.run(ctx.user_id, "whatsapp", "send_message", {"to": to, "message": message})
+
+
+def _tool_search_drive_extension(args: dict, ctx: ToolContext) -> dict:
+    return _tool_search_drive(args, ctx)

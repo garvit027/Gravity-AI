@@ -11,10 +11,24 @@ const PROVIDERS = [
 ];
 
 const OAUTH_PROVIDERS = ['chatgpt', 'gemini_oauth', 'claude_vertex'];
-const ONBOARD_PROVIDERS = PROVIDERS;
+
+function googleClientConfigured() {
+  const client = (G.connections && G.connections.google_client)
+    || (G.settings && G.settings.google_client)
+    || {};
+  return client.configured === true;
+}
+
+/** Google-account providers need an OAuth client; hide them when there is none. */
+function availableProviders() {
+  const google = googleClientConfigured();
+  return PROVIDERS.filter(([id]) => google || !['gemini_oauth', 'claude_vertex'].includes(id));
+}
 
 function providerOptions(selected) {
-  return PROVIDERS.map(([id, label]) => `<option value="${id}" ${selected === id ? 'selected' : ''}>${H.esc(label)}</option>`).join('');
+  return availableProviders()
+    .map(([id, label]) => `<option value="${id}" ${selected === id ? 'selected' : ''}>${H.esc(label)}</option>`)
+    .join('');
 }
 
 function secretState(has) {
@@ -65,21 +79,14 @@ function connectionRow(id, title, description, note = '') {
 function googleClientBlock(client) {
   const configured = client.configured === true;
   const managed = client.managed === true;
+  if (!configured) return '';
   const source = client.source === 'credentials_json'
     ? 'an OAuth client JSON file'
     : managed ? 'environment variables' : 'saved settings';
   const envFile = client.env_file || '~/Library/Application Support/Gravity AI/.env';
-  if (configured) {
-    return `<div class="conn-note-block oauth-ready">
-      <b>Google OAuth is configured on this installation</b>
-      <span>Using ${H.esc(source)}. The client secret stays in <span class="mono">${H.esc(envFile)}</span> and is never sent to this page. Click <b>Connect Google</b> above to finish sign-in and enable Gmail sending.</span>
-      <button class="btn ghost small" data-act="openOAuthEnv">Open credentials file</button>
-    </div>`;
-  }
-  return `<div class="conn-note-block oauth-missing">
-    <b>Google OAuth is not configured yet</b>
-    <span>Add your OAuth client ID and secret to <span class="mono">${H.esc(envFile)}</span>, then quit and reopen Gravity AI. No secret is typed into this page.</span>
-    <span class="mono env-example">GRAVITY_GOOGLE_CLIENT_ID=…apps.googleusercontent.com<br>GRAVITY_GOOGLE_CLIENT_SECRET=…<br>GRAVITY_GOOGLE_CLOUD_PROJECT=my-project-id</span>
+  return `<div class="conn-note-block oauth-ready">
+    <b>Google OAuth is configured on this installation</b>
+    <span>Using ${H.esc(source)}. The client secret stays in <span class="mono">${H.esc(envFile)}</span> and is never sent to this page. Click <b>Connect Google</b> above to finish sign-in and enable Gmail sending.</span>
     <button class="btn ghost small" data-act="openOAuthEnv">Open credentials file</button>
   </div>`;
 }
@@ -88,68 +95,83 @@ function connectionsSection() {
   const client = (G.connections && G.connections.google_client)
     || (G.settings && G.settings.google_client)
     || {};
+  const googleConfigured = client.configured === true;
   const uris = redirectUris();
   const uriRows = Object.entries(uris);
+  const chatgptRow = connectionRow('chatgpt', 'ChatGPT',
+    'ChatGPT Plus or Pro plan usage through the Responses API',
+    'Official “Sign in with ChatGPT” flow for local apps. First sign-in registers this Mac.');
+  const googleRows = googleConfigured ? `
+    ${connectionRow('google_workspace', 'Google Workspace',
+      'Gmail send, drafts and search · Sheets · Docs · Drive search · Calendar',
+      'One click signs in to the Google OAuth client configured for this installation.')}
+    ${connectionRow('google_cloud', 'Google Cloud (Gemini + Vertex)',
+      'Gemini through the Generative Language API and Claude through Vertex AI',
+      'Needs a Google Cloud project with billing enabled and the APIs turned on.')}
+  ` : '';
+  const googleSetup = googleConfigured ? `
+    <form id="googleClientForm">
+      <div class="form-grid">
+        <label class="field"><span>Google Cloud project ID ${client.project_source && client.project_source !== 'settings'
+          ? `<small class="muted">(set by credentials file)</small>` : ''}</span>
+          <input name="google_cloud_project" value="${H.attr(client.project || '')}"
+            ${client.project_source && client.project_source !== 'settings' ? 'readonly' : ''}
+            placeholder="my-gravity-project"></label>
+        <label class="field"><span>Default spreadsheet ID <small class="muted">(optional)</small></span>
+          <input name="google_sheet_id" value="${H.attr(client.sheet_id || '')}" placeholder="1AbC…"></label>
+        <label class="field"><span>Vertex region</span>
+          <input name="vertex_region" value="${H.attr((G.settings && G.settings.values && G.settings.values.vertex_region) || 'global')}" placeholder="global"></label>
+      </div>
+      <p class="fineprint" style="margin:2px 0 14px">Create the OAuth client as a <b>Web application</b> in Google Cloud Console → APIs &amp; Services → Credentials, then put its ID and secret in the credentials file. Google will show an “unverified app” warning until you publish the consent screen; that is expected for a personal OAuth client.</p>
+      <div class="settings-foot">
+        <div class="actions-row" style="display:flex;gap:8px">
+          <button class="btn primary" type="submit">Save Google settings</button>
+          <button class="btn ghost" type="button" data-act="refreshConnections">Refresh status</button>
+        </div>
+        <span class="fineprint" id="connectionOut"></span>
+      </div>
+    </form>
+
+    <div class="redirect-block">
+      <b>Authorized redirect URIs</b>
+      <p>Add these exactly. They include the local port Gravity is running on right now, so add a new URI if the port changes.</p>
+      ${uriRows.length ? uriRows.map(([id, uri]) => `
+        <div class="redirect-row">
+          <span class="mono">${H.esc(uri)}</span>
+          <button class="btn ghost small" data-act="copyText" data-copy="${H.attr(uri)}">Copy</button>
+        </div>`).join('') : `<p class="fineprint">Start the Gravity server to see the redirect URIs for this port.</p>`}
+    </div>
+
+    <div class="conn-note-block">
+      <b>What to enable in Google Cloud</b>
+      <span>Enable Gmail, Google Sheets, Google Docs, Google Drive and Google Calendar APIs for Workspace. For Gemini and Claude on Vertex, enable the Generative Language API and Vertex AI API, and attach billing to the project. Gravity never asks for a Google API key in this flow.</span>
+    </div>
+  ` : `
+    <div class="conn-note-block">
+      <b>Gmail, Docs and Sheets need no Google OAuth</b>
+      <span>Gravity opens the real Gmail, Docs or Sheets page in the browser you are already signed into, fills it in, and verifies a send from Gmail’s own window. Nothing to configure here.</span>
+    </div>
+  `;
   return `
     <section class="card settings-section" id="connections">
       <div class="settings-head">
         <div class="settings-icon">⚯</div>
-        <div><h3>Accounts &amp; connections</h3><p>Sign in directly. Gravity stores OAuth tokens in the macOS Keychain — never in SQLite and never in this page.</p></div>
+        <div><h3>Accounts &amp; connections</h3><p>Gmail, Docs and Sheets use your signed-in browser. ChatGPT signs in directly. Tokens never touch SQLite or this page.</p></div>
       </div>
       <div class="settings-body">
         ${googleClientBlock(client)}
         <div class="conn-list">
-          ${connectionRow('google_workspace', 'Google Workspace',
-            'Gmail send, drafts and search · Sheets · Docs · Drive search · Calendar',
-            'One click signs in to the Google OAuth client configured for this installation.')}
-          ${connectionRow('google_cloud', 'Google Cloud (Gemini + Vertex)',
-            'Gemini through the Generative Language API and Claude through Vertex AI',
-            'Needs a Google Cloud project with billing enabled and the APIs turned on.')}
-          ${connectionRow('chatgpt', 'ChatGPT',
-            'ChatGPT Plus or Pro plan usage through the Responses API',
-            'Official “Sign in with ChatGPT” flow for local apps. First sign-in registers this Mac.')}
+          ${googleRows}
+          ${chatgptRow}
         </div>
+
+        ${googleSetup}
 
         <div class="conn-note-block">
           <b>Anthropic account sign-in</b>
-          <span>Anthropic does not allow third-party apps to use a Claude.ai subscription through OAuth. Use <b>Claude via Google Cloud</b> above (Vertex AI, Google billing). Gravity does not pretend a subscription sign-in exists, and it no longer accepts an Anthropic API key for reasoning.</span>
-        </div>
-
-        <form id="googleClientForm">
-          <div class="form-grid">
-            <label class="field"><span>Google Cloud project ID ${client.project_source && client.project_source !== 'settings'
-              ? `<small class="muted">(set by credentials file)</small>` : ''}</span>
-              <input name="google_cloud_project" value="${H.attr(client.project || '')}"
-                ${client.project_source && client.project_source !== 'settings' ? 'readonly' : ''}
-                placeholder="my-gravity-project"></label>
-            <label class="field"><span>Default spreadsheet ID <small class="muted">(optional)</small></span>
-              <input name="google_sheet_id" value="${H.attr(client.sheet_id || '')}" placeholder="1AbC…"></label>
-            <label class="field"><span>Vertex region</span>
-              <input name="vertex_region" value="${H.attr((G.settings && G.settings.values && G.settings.values.vertex_region) || 'global')}" placeholder="global"></label>
-          </div>
-          <p class="fineprint" style="margin:2px 0 14px">Create the OAuth client as a <b>Web application</b> in Google Cloud Console → APIs &amp; Services → Credentials, then put its ID and secret in the credentials file. Google will show an “unverified app” warning until you publish the consent screen; that is expected for a personal OAuth client.</p>
-          <div class="settings-foot">
-            <div class="actions-row" style="display:flex;gap:8px">
-              <button class="btn primary" type="submit">Save Google settings</button>
-              <button class="btn ghost" type="button" data-act="refreshConnections">Refresh status</button>
-            </div>
-            <span class="fineprint" id="connectionOut"></span>
-          </div>
-        </form>
-
-        <div class="redirect-block">
-          <b>Authorized redirect URIs</b>
-          <p>Add these exactly. They include the local port Gravity is running on right now, so add a new URI if the port changes.</p>
-          ${uriRows.length ? uriRows.map(([id, uri]) => `
-            <div class="redirect-row">
-              <span class="mono">${H.esc(uri)}</span>
-              <button class="btn ghost small" data-act="copyText" data-copy="${H.attr(uri)}">Copy</button>
-            </div>`).join('') : `<p class="fineprint">Start the Gravity server to see the redirect URIs for this port.</p>`}
-        </div>
-
-        <div class="conn-note-block">
-          <b>What to enable in Google Cloud</b>
-          <span>Enable Gmail, Google Sheets, Google Docs, Google Drive and Google Calendar APIs for Workspace. For Gemini and Claude on Vertex, enable the Generative Language API and Vertex AI API, and attach billing to the project. Gravity never asks for a Google API key in this flow.</span>
+          <span>Anthropic does not allow third-party apps to use a Claude.ai subscription through OAuth. ${googleConfigured
+            ? 'Use <b>Claude via Google Cloud</b> above (Vertex AI, Google billing).'
+            : 'Gravity does not offer a Claude subscription sign-in and no longer accepts an Anthropic API key for reasoning.'}</span>
         </div>
 
         <div class="conn-note-block">
@@ -264,7 +286,7 @@ Views.settings = function settingsView() {
         <h1 class="page-title">Make Gravity yours</h1>
         <p class="page-sub">OAuth tokens are written to the macOS Keychain. Everything else lives in a local SQLite database scoped to your account.</p>
       </div>
-      <span class="chip">v3.0 · local-first</span>
+      <span class="chip">v3.2 · local-first</span>
     </div>
 
     <div class="provider-banner">
@@ -462,7 +484,7 @@ const Onboarding = {
       const isAccount = OAUTH_PROVIDERS.includes(this.provider);
       body = `
         <div class="provider-choices">
-          ${ONBOARD_PROVIDERS.map(([id, label, desc]) => `
+          ${availableProviders().map(([id, label, desc]) => `
             <button class="provider-choice ${this.provider === id ? 'active' : ''}" data-act="onboardProvider" data-provider="${id}">
               <b>${H.esc(label)}</b><small>${H.esc(desc)}</small>
             </button>`).join('')}

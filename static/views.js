@@ -89,6 +89,12 @@ const TOOL_LABELS = {
   notify: 'Notification',
   run_shortcut: 'Shortcut run',
   system_status: 'System status',
+  remember: 'Memory saved',
+  forget_memory: 'Memory forgotten',
+  list_memories: 'Memory read',
+  read_screen: 'Screen read',
+  click_text: 'Clicked on screen',
+  check_reminders: 'Reminders delivered',
 };
 
 function actionCard(action) {
@@ -126,6 +132,10 @@ function messageHTML(message, index) {
     ? `<div class="msg-actions">${message.actions.map(actionCard).join('')}</div>`
     : '';
   const notice = message.notice ? `<p class="msg-notice">${H.esc(message.notice)}</p>` : '';
+  const failed = !isUser && (message.actions || []).some((a) => !a.ok);
+  const retry = failed
+    ? `<button class="btn ghost small" data-act="retryLast">Try that again</button>`
+    : '';
   const speak = !isUser
     ? `<button class="speak-mini" data-act="speakMessage" data-index="${index}">
          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 5 6 9H2v6h4l5 4V5Z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/></svg>
@@ -139,7 +149,7 @@ function messageHTML(message, index) {
         ${meta}
         <div class="msg-text">${H.esc(message.text || '')}</div>
         ${tools}${actions}${notice}
-        ${speak}
+        ${retry}${speak}
       </div>
     </div>`;
 }
@@ -174,6 +184,42 @@ function providerTruth() {
 
 const Views = {};
 
+function readinessCard() {
+  const r = G.readiness || null;
+  if (!r) {
+    return `<section class="card panel readiness">
+      <div class="panel-head"><div><h3 class="panel-title">Action readiness</h3>
+      <p class="panel-sub">Checking Gmail, browser control, reminders and memory.</p></div>
+      <button class="btn ghost small" data-act="refreshReadiness">Refresh</button></div>
+    </section>`;
+  }
+  const perms = r.permissions || {};
+  const browser = r.browser || {};
+  const reminders = r.reminders || {};
+  const emailPath = r.google_connected ? 'Gmail API (OAuth)' : r.smtp_configured ? 'SMTP' : 'Signed-in browser';
+  const chips = [
+    ['Gmail send', emailPath, r.google_connected || r.smtp_configured || (perms.accessibility && perms.automation)],
+    ['Browser control', browser.browser || 'Chrome', perms.accessibility && perms.automation],
+    ['Screen reading', perms.screen_recording ? 'Vision OCR ready' : 'Screen Recording needed', perms.screen_recording],
+    ['Reminders', reminders.fired_total ? `${reminders.fired_total} delivered` : 'Background daemon running', true],
+    ['Knowledge', r.provider && r.provider.provider !== 'local' ? (r.provider.label || 'LLM connected') : 'Local rules engine', r.provider && r.provider.ready !== false],
+  ];
+  return `<section class="card panel readiness">
+    <div class="panel-head">
+      <div><h3 class="panel-title">Action readiness</h3>
+      <p class="panel-sub">What Gravity can really do right now, based on live checks — not demo data.</p></div>
+      <button class="btn ghost small" data-act="refreshReadiness">Refresh</button>
+    </div>
+    <div class="readiness-grid">
+      ${chips.map(([label, detail, ok]) => `
+        <div class="readiness-item">
+          ${H.dot(!!ok)}
+          <div><b>${H.esc(label)}</b><small>${H.esc(detail)}</small></div>
+        </div>`).join('')}
+    </div>
+  </section>`;
+}
+
 Views.command = function commandView() {
   const d = G.dashboard || {};
   const counts = d.counts || {};
@@ -205,6 +251,20 @@ Views.command = function commandView() {
         </button>
       </div>
 
+      <div class="voice-modes">
+        <button class="mode-chip ${G.continuous ? 'on' : ''}" data-act="toggleContinuous" aria-pressed="${G.continuous}">
+          <span class="mode-dot ${G.continuous ? 'on' : ''}"></span>
+          Hands-free ${G.continuous ? 'on' : 'off'}
+        </button>
+        <button class="mode-chip ${G.wakeWord ? 'on' : ''}" data-act="toggleWakeWord" aria-pressed="${G.wakeWord}" ${G.continuous ? '' : 'disabled'}>
+          Wake word ${G.wakeWord ? '“Hey Gravity”' : 'off'}
+        </button>
+        ${G.speaking ? `<button class="mode-chip danger" data-act="stopSpeaking">Stop speaking</button>` : ''}
+        <span class="mode-hint">${G.continuous
+          ? (G.wakeWord ? 'Listening for “Hey Gravity”. Speak over a reply to interrupt it.' : 'Listening continuously. Speak over a reply to interrupt it.')
+          : 'Turn on hands-free to keep the mic open and interrupt replies by speaking.'}</span>
+      </div>
+
       <form class="command-input" id="commandForm">
         <div class="input-shell">
           <input id="commandInput" name="text" type="text" autocomplete="off" placeholder="Tell Gravity what to do…" ${G.busy ? 'disabled' : ''}>
@@ -231,8 +291,10 @@ Views.command = function commandView() {
       ${statCard('Spent', H.money(counts.expenses_total || 0), `${counts.expenses_count || 0} expense${counts.expenses_count === 1 ? '' : 's'} logged`)}
       ${statCard('Tasks open', counts.tasks_pending || 0, 'pending reminders')}
       ${statCard('Grievances', counts.tickets_open || 0, 'still open')}
-      ${statCard('Knowledge', counts.notes_count || 0, 'saved notes')}
+      ${statCard('Memory', counts.memories_count || 0, 'durable facts')}
     </div>
+
+    ${readinessCard()}
 
     <section class="card panel">
       <div class="panel-head">
