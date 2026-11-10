@@ -4,6 +4,8 @@
 
 There are no demo records, fabricated screenshots, or fake “sent” emails in this project. Every record you see was created by you, every action is logged, and every blocked action reports the exact macOS permission it needs.
 
+For the exact code-level behavior behind every command — the pipeline, all 53 tools, phone pairing, lid-closed mode, status vocabulary and failure lookup — see **[docs/WHAT_HAPPENS_WHEN.md](docs/WHAT_HAPPENS_WHEN.md)**.
+
 ---
 
 ## What actually works

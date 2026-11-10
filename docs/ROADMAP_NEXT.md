@@ -5,6 +5,10 @@ Everything in v3.2.0 is implemented and live-verified except the items listed in
 the implementation-ready backlog: each item states the real dependency, the files it
 touches, and how we prove it works without faking a result.
 
+For what the current build actually does per command, see
+[WHAT_HAPPENS_WHEN.md](WHAT_HAPPENS_WHEN.md). Keep the two in sync: that document is
+the behavior contract, this one is the remaining work.
+
 Design rules that every item below must obey:
 
 1. **No pretended success.** A result is `ok: true` only when the real surface
