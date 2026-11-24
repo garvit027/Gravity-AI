@@ -43,13 +43,14 @@ SERVICES = {
     "notion": {
         "label": "Notion",
         "secrets": ["notion_token"],
-        "actions": ["create_page", "search"],
+        "actions": ["create_page", "search", "create_task", "append_page", "get_page"],
         "config": ["notion_parent_page"],
     },
     "github": {
         "label": "GitHub",
         "secrets": ["github_token"],
-        "actions": ["create_issue", "list_issues", "comment_issue"],
+        "actions": ["create_issue", "list_issues", "comment_issue", "create_pull", "list_pulls",
+                    "assign_issue"],
         "config": ["github_repo"],
     },
     "jira": {
@@ -61,7 +62,7 @@ SERVICES = {
     "linear": {
         "label": "Linear",
         "secrets": ["linear_token"],
-        "actions": ["create_issue", "list_issues"],
+        "actions": ["create_issue", "list_issues", "list_teams", "update_issue", "add_comment"],
         "config": ["linear_team"],
     },
     "spotify": {
@@ -149,6 +150,12 @@ def _post(url: str, payload: dict, headers: Optional[dict] = None) -> dict:
 def _get(url: str, headers: Optional[dict] = None, params: Optional[dict] = None) -> dict:
     with httpx.Client(timeout=TIMEOUT) as client:
         response = client.get(url, headers=headers or {}, params=params or {})
+    return _response(response)
+
+
+def _patch(url: str, payload: dict, headers: Optional[dict] = None) -> dict:
+    with httpx.Client(timeout=TIMEOUT) as client:
+        response = client.patch(url, json=payload, headers=headers or {})
     return _response(response)
 
 
@@ -266,6 +273,31 @@ def _notion(user_id: int, action: str, payload: dict) -> dict:
              "title": _notion_title(page)}
             for page in pages[:20]
         ]}
+    if action == "get_page":
+        page_id = str(payload.get("page_id") or payload.get("id") or "").strip()
+        if not page_id:
+            return {"ok": False, "status": "needs_config", "message": "Give me a Notion page id to read."}
+        blocks = _get(f"https://api.notion.com/v1/blocks/{page_id}/children", headers=headers,
+                      params={"page_size": 100})
+        if not blocks["ok"]:
+            return blocks
+        lines = [_notion_plain(block) for block in blocks["data"].get("results") or []]
+        return {"ok": True, "page_id": page_id, "text": "\n".join(line for line in lines if line),
+                "message": f"Read {len(lines)} Notion block(s)."}
+    if action == "append_page":
+        page_id = str(payload.get("page_id") or payload.get("id") or "").strip()
+        content = str(payload.get("content") or payload.get("text") or "").strip()
+        if not page_id or not content:
+            return {"ok": False, "status": "needs_config", "message": "append_page needs page_id and content."}
+        children = [{
+            "object": "block", "type": "paragraph",
+            "paragraph": {"rich_text": [{"type": "text", "text": {"content": chunk[:1900]}}]},
+        } for chunk in content.split("\n\n") if chunk.strip()][:40]
+        result = _patch(f"https://api.notion.com/v1/blocks/{page_id}/children",
+                        {"children": children}, headers=headers)
+        if result["ok"]:
+            return {"ok": True, "message": f"Appended {len(children)} block(s) to the Notion page."}
+        return result
     settings = db.get_settings(user_id)
     parent = str(payload.get("parent_page") or settings.get("notion_parent_page") or "").strip()
     if not parent:
@@ -273,6 +305,23 @@ def _notion(user_id: int, action: str, payload: dict) -> dict:
                 "message": "Set notion_parent_page in Settings → Integrations first."}
     title = str(payload.get("title") or "Gravity note").strip()
     content = str(payload.get("content") or payload.get("text") or "").strip()
+    if action == "create_task":
+        body = {
+            "parent": {"page_id": parent},
+            "properties": {"title": {"title": [{"type": "text", "text": {"content": title}}]}},
+            "children": [{
+                "object": "block", "type": "to_do",
+                "to_do": {"checked": False, "rich_text": [{
+                    "type": "text", "text": {"content": content[:1900] or title},
+                }]},
+            }],
+        }
+        result = _post("https://api.notion.com/v1/pages", body, headers=headers)
+        if result["ok"]:
+            page = result["data"]
+            return {"ok": True, "message": f"Created Notion task '{title}'.",
+                    "url": page.get("url"), "data": page}
+        return result
     body = {
         "parent": {"page_id": parent},
         "properties": {"title": {"title": [{"type": "text", "text": {"content": title}}]}},
@@ -298,6 +347,13 @@ def _notion_title(page: dict) -> str:
     title = page.get("title") or []
     if isinstance(title, list):
         return "".join(part.get("plain_text", "") for part in title)
+    return ""
+
+
+def _notion_plain(block: dict) -> str:
+    for value in (block.get("type") and [block.get(block["type"])]) or []:
+        rich = (value or {}).get("rich_text") or (value or {}).get("title") or []
+        return "".join(part.get("plain_text") or part.get("text", {}).get("content", "") for part in rich)
     return ""
 
 
@@ -348,6 +404,43 @@ def _github(user_id: int, action: str, payload: dict) -> dict:
                        {"body": body}, headers=headers)
         if result["ok"]:
             return {"ok": True, "message": f"Commented on issue #{number}.", "data": result["data"]}
+        return result
+    if action == "create_pull":
+        title = str(payload.get("title") or "").strip()
+        head = str(payload.get("head") or "").strip()
+        base = str(payload.get("base") or "main").strip()
+        if not title or not head:
+            return {"ok": False, "status": "needs_config",
+                    "message": "create_pull needs a title and a head branch."}
+        result = _post(f"https://api.github.com/repos/{repo}/pulls", {
+            "title": title, "head": head, "base": base, "body": str(payload.get("body") or ""),
+        }, headers=headers)
+        if result["ok"]:
+            pull = result["data"]
+            return {"ok": True, "message": f"Opened PR #{pull.get('number')} into {base}.",
+                    "url": pull.get("html_url"), "data": pull}
+        return result
+    if action == "list_pulls":
+        result = _get(f"https://api.github.com/repos/{repo}/pulls", headers=headers,
+                      params={"state": str(payload.get("state") or "open"),
+                              "per_page": int(payload.get("limit") or 20)})
+        if not result["ok"]:
+            return result
+        return {"ok": True, "pulls": [
+            {"number": item.get("number"), "title": item.get("title"), "url": item.get("html_url"),
+             "state": item.get("state")} for item in result["data"]
+        ]}
+    if action == "assign_issue":
+        number = payload.get("number")
+        assignees = payload.get("assignees") or ([payload["assignee"]] if payload.get("assignee") else [])
+        if not number or not assignees:
+            return {"ok": False, "status": "needs_config", "message": "assign_issue needs a number and assignees."}
+        result = _post(f"https://api.github.com/repos/{repo}/issues/{number}/assignees",
+                       {"assignees": assignees}, headers=headers)
+        if result["ok"]:
+            return {"ok": True, "message": f"Assigned issue #{number}.",
+                    "data": {"assignees": [a.get("login") for a in result["data"].get("assignees") or []]
+                             if isinstance(result["data"], dict) else assignees}}
         return result
     return {"ok": False, "status": "unsupported", "message": f"Unknown GitHub action: {action}"}
 
@@ -439,6 +532,54 @@ def _linear(user_id: int, action: str, payload: dict) -> dict:
         issue = data.get("issue") or {}
         return {"ok": True, "message": f"Created Linear issue {issue.get('identifier')}.",
                 "url": issue.get("url"), "data": issue}
+    if action == "list_teams":
+        query = "{ teams(first: 50) { nodes { id name key } } }"
+        result = _post("https://api.linear.app/graphql", {"query": query}, headers=headers)
+        if not result["ok"]:
+            return result
+        return {"ok": True, "teams": ((result["data"].get("data") or {}).get("teams") or {}).get("nodes") or []}
+    if action == "update_issue":
+        issue_id = str(payload.get("issue_id") or payload.get("id") or "").strip()
+        if not issue_id:
+            return {"ok": False, "status": "needs_config", "message": "update_issue needs an issue_id."}
+        changes = {}
+        for key in ("title", "description", "stateId"):
+            if payload.get(key):
+                changes[key] = payload[key]
+        if not changes:
+            return {"ok": False, "message": "Give me a title, description or stateId to change."}
+        query = """
+        mutation Update($id: String!, $input: IssueUpdateInput!) {
+          issueUpdate(id: $id, input: $input) { success issue { id identifier title url } }
+        }"""
+        result = _post("https://api.linear.app/graphql",
+                       {"query": query, "variables": {"id": issue_id, "input": changes}}, headers=headers)
+        if not result["ok"]:
+            return result
+        data = (result["data"].get("data") or {}).get("issueUpdate") or {}
+        if not data.get("success"):
+            return {"ok": False, "status": "linear_error",
+                    "message": json.dumps(result["data"].get("errors") or "Linear rejected the update.")[:500]}
+        return {"ok": True, "message": "Updated the Linear issue.", "data": data.get("issue")}
+    if action == "add_comment":
+        issue_id = str(payload.get("issue_id") or payload.get("id") or "").strip()
+        body = str(payload.get("body") or payload.get("text") or "").strip()
+        if not issue_id or not body:
+            return {"ok": False, "status": "needs_config", "message": "add_comment needs issue_id and body."}
+        query = """
+        mutation Comment($input: CommentCreateInput!) {
+          commentCreate(input: $input) { success comment { id body } }
+        }"""
+        result = _post("https://api.linear.app/graphql",
+                       {"query": query, "variables": {"input": {"issueId": issue_id, "body": body}}},
+                       headers=headers)
+        if not result["ok"]:
+            return result
+        data = (result["data"].get("data") or {}).get("commentCreate") or {}
+        if not data.get("success"):
+            return {"ok": False, "status": "linear_error",
+                    "message": json.dumps(result["data"].get("errors") or "Linear rejected the comment.")[:500]}
+        return {"ok": True, "message": "Commented on the Linear issue.", "data": data.get("comment")}
     query = """
     query Issues($teamId: String) {
       issues(first: 25, filter: {team: {id: {eq: $teamId}}}) {

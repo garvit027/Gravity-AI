@@ -26,6 +26,10 @@ const G = {
   browserVoices: [],
   micPermission: null,
   screenshotAt: 0,
+  progress: { events: [], plan: null, confirmation: null, screen_watch: null },
+  progressSource: null,
+  progressTimer: null,
+  screenResult: {},
   recognition: null,
   recorder: null,
   chunks: [],
@@ -90,9 +94,11 @@ function storeSession(result) {
 }
 
 function clearSession() {
+  stopProgressStream();
   G.token = '';
   G.user = null;
   G.messages = [];
+  G.progress = { events: [], plan: null, confirmation: null, screen_watch: null };
   localStorage.removeItem('gravity.token');
 }
 
@@ -116,6 +122,7 @@ async function showApp() {
     $('#menuEmail').textContent = G.user.email || '';
   }
   await Promise.allSettled([loadSettings(), loadPermissions(), loadDashboard(), loadConnections(), loadReadiness()]);
+  startProgressStream();
   updateChrome();
   if (G.user && !G.user.onboarded) openOnboarding();
   await switchTab('command', false);
@@ -322,6 +329,10 @@ async function loadTab(tab) {
     ]);
     const x = expansionData();
     x.phone = { ...phoneInfo, keepawake: keepawakeInfo };
+  } else if (tab === 'screen') {
+    const watch = await api('/screen/watch');
+    const x = expansionData();
+    x.screen = { watch };
   } else if (tab === 'activity') {
     G.data.activity = (await api('/activity')).items || [];
   } else if (tab === 'computer') {
@@ -352,6 +363,59 @@ function renderView() {
     const convo = $('#conversation');
     if (convo) convo.scrollTop = convo.scrollHeight;
   }
+}
+
+/* ---------------------------- Live progress ---------------------------- */
+
+async function refreshProgress() {
+  try {
+    G.progress = await api('/progress');
+    updateProgressUI();
+  } catch (_) { /* the stream will retry; never break a command over diagnostics */ }
+}
+
+function updateProgressUI() {
+  const live = $('#progressLive');
+  if (live && typeof progressLiveHTML === 'function') live.innerHTML = progressLiveHTML();
+  const badge = $('#progressBadge');
+  if (badge) {
+    const pending = !!(G.progress && G.progress.confirmation);
+    badge.textContent = pending ? 'Needs your OK' : ((G.progress && G.progress.events || []).some((e) => e.status === 'running') ? 'Working' : 'Idle');
+    badge.classList.toggle('warn', pending);
+  }
+}
+
+function startProgressStream() {
+  if (!G.user || !G.token || G.progressSource || typeof EventSource === 'undefined') return;
+  try {
+    const source = new EventSource(`/api/progress/stream?token=${encodeURIComponent(G.token)}`);
+    source.onmessage = (event) => {
+      try {
+        const data = JSON.parse(event.data);
+        if (data && data.id) {
+          G.progress.events = (G.progress.events || []).filter((e) => e.id !== data.id);
+          G.progress.events.push(data);
+          G.progress.events = G.progress.events.slice(-40);
+          updateProgressUI();
+        }
+      } catch (_) { /* ignore malformed diagnostic frames */ }
+      refreshProgress();
+    };
+    G.progressSource = source;
+  } catch (_) { startProgressPoll(); }
+}
+
+function startProgressPoll() {
+  if (G.progressTimer) return;
+  refreshProgress();
+  G.progressTimer = setInterval(refreshProgress, 1800);
+}
+
+function stopProgressStream() {
+  if (G.progressSource) { try { G.progressSource.close(); } catch (_) { /* noop */ } }
+  G.progressSource = null;
+  if (G.progressTimer) clearInterval(G.progressTimer);
+  G.progressTimer = null;
 }
 
 /* ------------------------------- Voice ------------------------------- */
@@ -637,6 +701,7 @@ async function sendCommand(text, source = 'text') {
   G.messages.push({ role: 'user', text: command });
   G.busy = true;
   if (G.activeTab !== 'command') { G.activeTab = 'command'; $$('.nav-item').forEach((el) => el.classList.toggle('active', el.dataset.tab === 'command')); }
+  refreshProgress();
   renderView();
   try {
     const result = await api('/command', { method: 'POST', body: { text: command, history, source } });
@@ -651,6 +716,11 @@ async function sendCommand(text, source = 'text') {
       at: result.at,
     });
     G.provider = { ...(G.provider || {}), provider: result.provider, label: result.provider_label, model: result.model, ready: result.mode !== 'local' || result.provider === 'local' };
+    if (result.plan) {
+      G.progress.plan = result.plan;
+      updateProgressUI();
+    }
+    await refreshProgress();
     if (result.spoken_response) speak(result.spoken_response);
     await loadDashboard();
     await loadReadiness();

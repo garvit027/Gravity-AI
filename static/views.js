@@ -220,6 +220,65 @@ function readinessCard() {
   </section>`;
 }
 
+function progressLiveHTML() {
+  const p = G.progress || {};
+  const events = p.events || [];
+  const plan = p.plan || {};
+  const steps = plan.steps || [];
+  const confirmation = p.confirmation;
+  const watch = p.screen_watch || {};
+  const recent = events.slice(-7).reverse();
+  const tone = (status) => status === 'done' || status === 'success' ? 'green'
+    : status === 'error' ? 'red' : status === 'waiting' ? 'amber' : 'blue';
+  const planHTML = steps.length ? `
+    <div class="plan-track">
+      ${steps.map((s) => `
+        <div class="plan-step ${H.attr(s.status)}">
+          <span class="plan-index">${Number(s.index) || 1}</span>
+          <div><b>${H.esc(s.label)}</b><small>${H.esc(s.tool || 'tool')} · ${H.esc(s.status)}</small></div>
+          ${s.destructive ? H.tag('asks first', 'amber') : ''}
+        </div>`).join('')}
+    </div>` : '';
+  const confirmHTML = confirmation ? `
+    <div class="confirm-card">
+      <div class="confirm-mark">!</div>
+      <div class="confirm-copy">
+        <b>Waiting for your OK</b>
+        <p>${H.esc(confirmation.summary || confirmation.tool || 'An action')}. Nothing has been sent or changed yet.</p>
+      </div>
+      <div class="confirm-buttons">
+        <button class="btn primary small" data-act="confirmAction" data-approve="true">Confirm</button>
+        <button class="btn ghost small" data-act="confirmAction" data-approve="false">Cancel</button>
+      </div>
+    </div>` : '';
+  const watchHTML = watch.running ? `
+    <div class="progress-line running"><span class="tag blue">screen</span>
+      <b>${H.esc((watch.session || {}).mode || 'watch')} is live</b>
+      <span>${H.esc((watch.session || {}).changes || 0)} change(s) seen</span></div>` : '';
+  const eventsHTML = recent.length ? recent.map((e) => `
+    <div class="progress-line ${H.attr(e.status)}">
+      <span class="progress-time">${H.esc(e.ts)}</span>
+      ${H.tag(e.kind, tone(e.status))}
+      <b>${H.esc(e.label)}</b>
+      ${e.detail ? `<span>${H.esc(e.detail)}</span>` : ''}
+      ${e.step && e.total ? `<span class="progress-count">${Number(e.step)}/${Number(e.total)}</span>` : ''}
+    </div>`).join('') : `<p class="fineprint">No tools have run yet in this session. Ask Gravity to do something and each real step appears here.</p>`;
+  return `${planHTML}${confirmHTML}${watchHTML}${eventsHTML}`;
+}
+
+function progressPanelHTML() {
+  const pending = !!(G.progress && G.progress.confirmation);
+  return `
+    <section class="card panel" id="progressPanel">
+      <div class="panel-head">
+        <div><h3 class="panel-title">What Gravity is doing</h3>
+        <p class="panel-sub">Live steps from the real tool layer, bridge and screen watch. Nothing here is a prediction.</p></div>
+        <span class="chip ${pending ? 'warn' : ''}" id="progressBadge">${pending ? 'Needs your OK' : 'Idle'}</span>
+      </div>
+      <div id="progressLive">${progressLiveHTML()}</div>
+    </section>`;
+}
+
 Views.command = function commandView() {
   const d = G.dashboard || {};
   const counts = d.counts || {};
@@ -295,6 +354,7 @@ Views.command = function commandView() {
     </div>
 
     ${readinessCard()}
+    ${progressPanelHTML()}
 
     <section class="card panel">
       <div class="panel-head">

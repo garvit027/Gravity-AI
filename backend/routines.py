@@ -83,6 +83,135 @@ def describe(schedule: str) -> str:
         return schedule
 
 
+def parse_request(text: str) -> Optional[dict]:
+    """Turn a spoken routine request into a real, reviewable routine draft.
+
+    Examples that parse: "every 6pm send good morning to mamma",
+    "set a routine that every weekday at 9am emails the report to boss@x.com",
+    "remind me every 30 minutes to drink water". Nothing is created here — the
+    caller shows the plan and calls :func:`create` only after approval.
+    """
+    raw = (text or "").strip()
+    lower = raw.lower()
+    if not lower:
+        return None
+    # A plain "remind me on Friday" is a one-off task, not a routine. Only
+    # recurring language (or an explicit "routine") may be drafted here.
+    recurring = bool(re.search(
+        r"\b(every|each|daily|everyday|every day|weekly|monthly|hourly|weekdays?|workdays?)\b", lower
+    )) or "routine" in lower
+    if not recurring:
+        return None
+
+    schedule = ""
+    interval = _INTERVAL_RE.search(lower)
+    if interval:
+        schedule = f"every {interval.group(1)} {interval.group(2).lower()}"
+    elif lower in {"hourly", "every hour"}:
+        schedule = "every hour"
+    elif "weekday" in lower or "workday" in lower:
+        parsed = _parse_time(lower)
+        schedule = f"weekdays at {_clock(parsed)}" if parsed else "weekdays at 9:00 AM"
+    else:
+        day = next((name for name in WEEKDAYS
+                    if re.search(rf"\b{name}s?\b", lower)), "")
+        if day:
+            parsed = _parse_time(lower)
+            schedule = f"{day}s at {_clock(parsed)}" if parsed else f"{day}s at 9:00 AM"
+        elif any(word in lower for word in ("daily", "every day", "each day", "every morning",
+                                            "every evening", "every night")) or re.search(
+                r"\bevery\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)\b", lower):
+            parsed = _parse_time(lower)
+            schedule = f"daily at {_clock(parsed)}" if parsed else "daily at 9:00 AM"
+        elif "tomorrow" in lower:
+            parsed = _parse_time(lower) or (9, 0)
+            tomorrow = _now() + timedelta(days=1)
+            schedule = _iso(tomorrow.replace(hour=parsed[0], minute=parsed[1], second=0, microsecond=0))
+    if not schedule or not next_occurrence(schedule):
+        return None
+
+    action_text = re.sub(r"^(?:please\s+)?(?:set up|set|create|make|start|add)\s+(?:a\s+|an\s+|my\s+)?"
+                         r"(?:new\s+)?routine\s*(?:that|to|which|where)?\s*", "", raw, flags=re.I)
+    action_text = re.sub(r"^remind me\s+", "", action_text, flags=re.I)
+    action_text = re.sub(r"^(?:every|each)\s+\S+\s+(?:at\s+)?\S+(?:\s+am|\s+pm)?\s*", "", action_text,
+                         flags=re.I)
+    action_text = re.sub(r"^(?:at|on)\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?\s*", "", action_text, flags=re.I)
+    action_text = re.sub(r"\s+", " ", action_text).strip(" ,.")
+
+    email_match = re.search(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", action_text)
+    to = email_match.group(0) if email_match else ""
+    wants_message = any(word in lower for word in ("send", "message", "text", "whatsapp", "email", "mail", "tell"))
+    wants_task = any(word in lower for word in ("remind me to", "reminder to", "task to"))
+
+    content = action_text
+    if email_match:
+        content = (action_text[:email_match.start()] + " " + action_text[email_match.end():]).strip()
+    recipient = ""
+    to_match = re.search(r"\b(?:to|for)\s+([A-Za-z][\w'’.-]*(?:\s+[A-Za-z][\w'’.-]*){0,3})", content, re.I)
+    if to_match:
+        recipient = to_match.group(1).strip(" ,.")
+        content = (content[:to_match.start()] + " " + content[to_match.end():]).strip()
+
+    content = re.sub(r"^(?:please\s+)?(?:send|email|mail|text|whatsapp|message|tell|remind me to|reminder to|task to)\s+",
+                     "", content, flags=re.I)
+    content = re.sub(r"^(?:a\s+|an\s+|the\s+)?(?:message|email|mail|note|reminder)\s+", "", content, flags=re.I)
+    content = re.sub(r"\b(?:saying|that says|with the message|telling them|to tell them)\b", "", content, flags=re.I)
+    content = re.sub(r"\s+", " ", content).strip(" ,.")
+    message = content or "Good morning"
+    subject = _title_case(message)[:80]
+
+    if to or "email" in lower or "mail" in lower:
+        if email_match and to:
+            to = email_match.group(0)
+        if not to:
+            return None  # never invent an address
+        step = {"tool": "send_email", "args": {"to": to, "subject": subject, "body": message}}
+        kind = "email"
+    elif recipient and (wants_message or "whatsapp" in lower or "text" in lower):
+        step = {"tool": "run_integration", "args": {
+            "service": "whatsapp", "action": "send_message",
+            "to": recipient, "message": message,
+        }}
+        kind = "whatsapp"
+    elif wants_task:
+        step = {"tool": "create_task", "args": {"title": message, "due_at": next_occurrence(schedule)}}
+        kind = "task"
+    else:
+        step = {"tool": "notify", "args": {"title": subject, "message": message}}
+        kind = "notification"
+
+    name = _title_case(message)[:52] or "Gravity routine"
+    return {
+        "name": name,
+        "schedule": schedule,
+        "steps": [step],
+        "kind": kind,
+        "recipient": to or recipient,
+        "message": message,
+        "summary": f"{describe(schedule)}: {_summary_action(step)}",
+        "next_run": next_occurrence(schedule),
+    }
+
+
+def _title_case(value: str) -> str:
+    text = re.sub(r"\s+", " ", (value or "").strip())
+    if not text:
+        return ""
+    return text[0].upper() + text[1:]
+
+
+def _summary_action(step: dict) -> str:
+    tool = step.get("tool")
+    args = step.get("args") or {}
+    if tool == "send_email":
+        return f"email {args.get('to')} — {args.get('subject')}"
+    if tool == "run_integration":
+        return f"WhatsApp {args.get('to')} — {args.get('message')}"
+    if tool == "create_task":
+        return f"task: {args.get('title')}"
+    return f"notify: {args.get('message')}"
+
+
 def _clock(parsed: Optional[tuple[int, int]]) -> str:
     if not parsed:
         return ""

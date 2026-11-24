@@ -163,6 +163,12 @@ CREATE TABLE IF NOT EXISTS pending_actions (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS confirmations (
+    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    payload TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS audit_logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -459,6 +465,19 @@ def update_user(user_id: int, name: Optional[str] = None, onboarded: Optional[bo
         conn.close()
 
 
+def primary_user_id() -> Optional[int]:
+    """Best-effort local user for native-shell settings (most recent session)."""
+    conn = get_db()
+    try:
+        row = conn.execute("SELECT user_id FROM sessions ORDER BY last_seen DESC LIMIT 1").fetchone()
+        if row:
+            return int(row["user_id"])
+        row = conn.execute("SELECT id FROM users ORDER BY id LIMIT 1").fetchone()
+        return int(row["id"]) if row else None
+    finally:
+        conn.close()
+
+
 def check_user_password(user_id: int, password: str) -> bool:
     conn = get_db()
     try:
@@ -501,6 +520,7 @@ DEFAULT_SETTINGS = {
     "smtp_security": "starttls",
     "sheet_webhook": "",
     "confirm_computer_use": "on",
+    "destructive_confirmation": "on",
     "google_client_id": "",
     "google_cloud_project": "",
     "google_sheet_id": "",
@@ -512,6 +532,7 @@ DEFAULT_SETTINGS = {
     # Native shell
     "global_hotkey": "cmd+shift+space",
     "menu_bar_mode": "off",
+    "start_at_login": "off",
     "wake_word_enabled": "on",
     "always_listening": "off",
     # Companion
@@ -1081,6 +1102,41 @@ def set_pending_action(user_id: int, payload: dict) -> None:
 def clear_pending_action(user_id: int) -> None:
     conn = get_db()
     conn.execute("DELETE FROM pending_actions WHERE user_id = ?", (user_id,))
+    conn.commit()
+    conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Spoken confirmation gate ("say confirm before I send")
+# ---------------------------------------------------------------------------
+
+def get_confirmation(user_id: int) -> Optional[dict]:
+    conn = get_db()
+    row = conn.execute("SELECT * FROM confirmations WHERE user_id = ?", (user_id,)).fetchone()
+    conn.close()
+    if not row:
+        return None
+    try:
+        payload = json.loads(row["payload"])
+    except (json.JSONDecodeError, TypeError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def set_confirmation(user_id: int, payload: dict) -> None:
+    conn = get_db()
+    conn.execute(
+        """INSERT INTO confirmations (user_id, payload, updated_at) VALUES (?, ?, ?)
+           ON CONFLICT(user_id) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at""",
+        (user_id, json.dumps(payload), utcnow()),
+    )
+    conn.commit()
+    conn.close()
+
+
+def clear_confirmation(user_id: int) -> None:
+    conn = get_db()
+    conn.execute("DELETE FROM confirmations WHERE user_id = ?", (user_id,))
     conn.commit()
     conn.close()
 

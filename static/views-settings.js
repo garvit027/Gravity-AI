@@ -361,6 +361,42 @@ Views.settings = function settingsView() {
 
     <section class="card settings-section">
       <div class="settings-head">
+        <div class="settings-icon">◎</div>
+        <div><h3>Background &amp; wake word</h3><p>Run with no window, start at login, and listen for “Hey Gravity” on this Mac.</p></div>
+      </div>
+      <div class="settings-body">
+        <form id="nativeForm">
+          <div class="form-grid">
+            <label class="field"><span>Launch style</span><select name="menu_bar_mode">
+              <option value="off" ${s.menu_bar_mode !== 'on' ? 'selected' : ''}>Background (menu bar only)</option>
+              <option value="on" ${s.menu_bar_mode === 'on' ? 'selected' : ''}>Show window at launch</option>
+            </select></label>
+            <label class="field"><span>Start at login</span><select name="start_at_login">
+              <option value="off" ${s.start_at_login !== 'on' ? 'selected' : ''}>Off</option>
+              <option value="on" ${s.start_at_login === 'on' ? 'selected' : ''}>On</option>
+            </select></label>
+            <label class="field"><span>Hands-free microphone</span><select name="always_listening">
+              <option value="off" ${s.always_listening !== 'on' ? 'selected' : ''}>Off — tap to talk</option>
+              <option value="on" ${s.always_listening === 'on' ? 'selected' : ''}>On — keep listening</option>
+            </select></label>
+            <label class="field"><span>Wake word</span><select name="wake_word_enabled">
+              <option value="on" ${s.wake_word_enabled !== 'off' ? 'selected' : ''}>Hey Gravity / OK Gravity</option>
+              <option value="off" ${s.wake_word_enabled === 'off' ? 'selected' : ''}>Off — every phrase counts</option>
+            </select></label>
+            <label class="field span-2"><span>Global hotkey</span><input name="global_hotkey" value="${H.attr(s.global_hotkey || 'cmd+shift+space')}" placeholder="cmd+shift+space"></label>
+            <label class="field span-2"><span>Outward action confirmation</span><select name="destructive_confirmation">
+              <option value="on" ${s.destructive_confirmation !== 'off' ? 'selected' : ''}>On — ask before sending or creating</option>
+              <option value="off" ${s.destructive_confirmation === 'off' ? 'selected' : ''}>Off — act immediately</option>
+            </select></label>
+          </div>
+          <p class="fineprint" style="margin:2px 0 14px">macOS needs your approval once for start at login (System Settings → General → Login Items &amp; Extensions). Speech uses on-device recognition when this Mac supports it; Gravity never claims it is local when it is not.</p>
+          <div class="settings-foot"><button class="btn primary" type="submit">Save background settings</button></div>
+        </form>
+      </div>
+    </section>
+
+    <section class="card settings-section">
+      <div class="settings-head">
         <div class="settings-icon">✉</div>
         <div><h3>Email &amp; SMTP</h3><p>Gravity sends through your own mail server. Nothing leaves without it.</p></div>
       </div>

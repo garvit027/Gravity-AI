@@ -8,8 +8,10 @@ Quick map:
 
 - [The request pipeline](#the-request-pipeline)
 - [Who answers: local rules vs a connected model](#who-answers-local-rules-vs-a-connected-model)
+- [Confirmations, plans and live progress](#confirmations-plans-and-live-progress)
 - [Status vocabulary](#status-vocabulary)
 - [Every tool, one by one](#every-tool-one-by-one)
+- [Screen presence](#screen-presence)
 - [The phone app](#the-phone-app)
 - [The desktop app](#the-desktop-app)
 - [Background work](#background-work)
@@ -39,24 +41,26 @@ voice or text
         │
         1. build ToolContext (user_id, transcript, source, settings)
         2. memory.extract_and_store(text)          ← durable facts, best effort
-        3. conversation.handle_pending(text)       ← finish an unfinished email/doc/sheet
+        3. conversation.handle_pending(text)       ← confirmation, calendar override, routine draft, slot filling
         4. conversation.maybe_start / maybe_start_doc
-        5. choose provider (connected account or local)
-        6. run a tool loop (max 6 steps) or the deterministic local engine
-        7. execute_tool() → real side effect → undo.record() → audit log
-        8. reply text + spoken_response + actions[] + status notice
+        5. planner.plan_for() → progress.publish_plan()   ← visible plan for compound requests
+        6. choose provider (connected account or local)
+        7. run a tool loop (max 6 steps) or the deterministic local engine
+        8. execute_tool() → conflict check → guard → real side effect → undo.record() → audit → progress
+        9. reply text + spoken_response + actions[] + plan + status notice
 ```
 
 | Step | What it means in practice |
 |---|---|
-| 1. Context | `ToolContext` carries the user id, the original transcript, the source (`ui`, `voice`, `mobile`, `routine`, `mcp`, `telegram`) and that user's settings. Every database call is scoped by `user_id`. |
+| 1. Context | `ToolContext` carries the user id, the original transcript, the source (`ui`, `voice`, `mobile`, `routine`, `mcp`, `telegram`, `background`) and that user's settings. Every database call is scoped by `user_id`. |
 | 2. Memory | `memory.extract_and_store()` scans the sentence for durable facts and preferences. A failure here is swallowed; it never blocks the action. |
-| 3. Pending action | If Gravity asked "who should I send it to?" and you answer with an address, the saved pending action is completed before any model is called. The pending record expires (`PENDING_TTL`). |
-| 4. Slot filling | An incomplete email/doc/sheet request is turned into a short question instead of a guessed action. |
-| 5. Provider | See [Who answers](#who-answers-local-rules-vs-a-connected-model). |
-| 6. Loop | A connected model can call up to `MAX_STEPS = 6` tools in one turn. The local engine runs deterministic rules instead. |
-| 7. Side effect | `execute_tool()` looks up `_tool_<name>`, runs it, records an inverse when reversible, and writes an audit row. Exceptions become `{"ok": false}` — they do not crash the server. |
-| 8. Reply | The response object always includes `reply`, `spoken_response`, `actions`, `provider`, `provider_label`, `model`, `mode`, and an optional `notice`. |
+| 3. Pending action | One record per user handles "send it to X", "book anyway" after a real calendar conflict, "create it" after a natural-language routine draft, and "confirm" for an outward-facing tool. Records expire and are consumed once. |
+| 4. Slot filling | An incomplete email/doc/sheet request is turned into a short question instead of a guessed action. An email flow that already asked "say send it to confirm" is marked `confirmed: true`, so the confirmation gate does not ask twice. |
+| 5. Plan | A compound request can publish an ordered plan to `backend/progress.py` before execution. The UI renders it as numbered steps; it is diagnostic, not a promise that every step will succeed. |
+| 6. Provider | See [Who answers](#who-answers-local-rules-vs-a-connected-model). |
+| 7. Loop | A connected model can call up to `MAX_STEPS = 6` tools in one turn. The local engine runs deterministic rules instead. |
+| 8. Side effect | `execute_tool()` checks for a real calendar overlap, runs `guard.evaluate()`, looks up `_tool_<name>`, records an inverse when reversible, writes an audit row, and emits progress events. Exceptions become `{"ok": false}` — they do not crash the server. |
+| 9. Reply | The response object always includes `reply`, `spoken_response`, `actions`, `provider`, `provider_label`, `model`, `mode`, and an optional `plan` and `notice`. |
 
 ### What the reply object contains
 
@@ -65,6 +69,7 @@ voice or text
 | `reply` | Text shown in the chat or phone bubble. |
 | `spoken_response` | Same text, intended for text-to-speech. |
 | `actions[]` | One entry per tool call: `{name, args, result}`, including `result.ok` and `result.status`. |
+| `plan` | Present when a visible multi-step plan was published for this turn. Each step has `index`, `label`, `tool`, `destructive` and `status`. |
 | `provider`, `provider_label` | Which brain answered. Local is clearly labelled. |
 | `model` | Model id, or `local-rules` for the deterministic engine. |
 | `mode` | `llm` or `local`. |
@@ -147,6 +152,34 @@ A connected provider receives the system prompt, the tool schemas, and the conve
 
 ---
 
+## Confirmations, plans and live progress
+
+### Spoken confirmation
+
+A first call to a destructive tool does **not** perform the action. `backend/guard.py` stores one pending confirmation per user in SQLite (`confirmations` table), valid for five minutes, and returns `status: needs_confirmation` with a plain-English summary. The UI shows the same record with **Confirm** / **Cancel** buttons; both speech and buttons go through `conversation.handle_pending()`.
+
+| Tool family | Example | Gate |
+|---|---|---|
+| Mail and messages | `send_email`, `send_whatsapp` | Always asks unless a slot-filling reply already set `confirmed: true`. |
+| Shared state | `create_calendar_event`, `append_to_sheet`, `append_to_doc`, `delete_routine`, `run_routine` | Asks before the real write. |
+| Integrations | `run_integration` with `send_message`, `create_task`, `create_pull`, `update_issue`, `play`, … | Asks for write actions; read-only actions run normally. |
+
+`confirm` consumes the token once and reruns the exact saved tool call with `confirmed: true`. `cancel` clears it without calling the tool. A new command also drops the stale confirmation. Sources `routine`, `system` and `background` bypass the spoken gate only after the routine or approval flow has already been approved; `destructive_confirmation=off` in Settings also disables it, at the user's explicit choice.
+
+A calendar conflict is checked **before** the confirmation gate, so the person is not asked twice for the same event. A real overlap returns `status: calendar_conflict`, names the clashing event, and creates a separate `calendar_override` pending record. "Book anyway" sets `ignore_conflict` and `confirmed` before the tool runs; "cancel" leaves the calendar alone.
+
+Natural-language routines follow the same draft-then-commit pattern. "Every 6pm send good morning to mamma" becomes `{"schedule": "daily at 6:00 PM", "steps": [run_integration → whatsapp/send_message to mamma]}` and is stored as a `routine` pending record. Nothing is saved until "create it" (or the UI's confirm button). A plain "remind me on Friday" is not a routine; it stays a one-off task.
+
+### Live progress and visible plans
+
+`backend/progress.py` is a small in-process, per-user bus. Tools, the planner, the browser bridge and the screen watcher publish short events; the Command page reads them from `GET /api/progress` or subscribes to `GET /api/progress/stream` (SSE). `?token=` is accepted on the stream because `EventSource` cannot set headers. Events include `kind` (`tool`, `plan`, `bridge`, `screen`), `stage`, `label`, `status`, a truncated `detail`, and optional `step`/`total`.
+
+A compound request can publish an ordered plan with `planner.plan_for()` before the first tool runs. Plan steps are shown as numbered cards and updated by `execute_tool()`. None of this changes the result: a failed tool is still `ok: false`, and the audit log remains the single source of truth for what actually happened.
+
+The native app is authoritative for background preferences. It polls `GET /api/native/config` with its per-launch bridge token and reads `menu_bar_mode`, `start_at_login`, `wake_word_enabled`, `always_listening`, `global_hotkey` and `destructive_confirmation` from the same SQLite settings the web UI edits.
+
+---
+
 ## Status vocabulary
 
 Gravity uses tool statuses, not vibes. The important distinction is `ok: false` plus a specific `status`, never a fake success.
@@ -156,7 +189,11 @@ Gravity uses tool statuses, not vibes. The important distinction is `ok: false` 
 | `success` / `ok` | Most tools, bridge results | The real action completed. |
 | `error` | Any tool | An exception or OS failure. The message is included. |
 | `unhandled` | Local engine audit | No deterministic rule matched. Nothing ran. |
-| `needs_setup` | Integrations, WhatsApp, vision, sheets | A connection or configuration is missing. The message names what. |
+| `needs_confirmation` | Guard on destructive tools | The exact action was stored, but nothing was sent, posted or created. Wait for "confirm" or "cancel". |
+| `calendar_conflict` | `create_calendar_event` | A real overlap was found in Google Calendar or the local event store. No event was created; "book anyway" is a separate override. |
+| `needs_setup` | Integrations, WhatsApp, vision, sheets, screen translation | A connection or configuration is missing. The message names what; no OCR text is invented and no translation is fabricated. |
+| `no_total_found` / `needs_review` | `invoice_total`, `expense_from_screen` | No plausible total, or several amounts with no labelled final total. The OCR text is returned for review. |
+| `ocr_extracted` / `model_extracted` | `invoice_total` | The amount came from labelled OCR text, or from the connected model when OCR was ambiguous. The source is stated. |
 | `needs_login` | Browser Gmail/Docs/Sheets | The signed-in browser profile is not signed into Google. |
 | `needs_config` | Slack/Discord/Telegram/Notion/… | A required non-secret configuration value is empty. |
 | `needs_admin` | Lid-closed mode | `pmset -a disablesleep 1` needs the Mac admin password once. |
@@ -198,7 +235,7 @@ Gravity uses tool statuses, not vibes. The important distinction is `ok: false` 
 
 ## Every tool, one by one
 
-The registry is `TOOL_SCHEMAS` in `backend/tools.py` — 53 tools. Every execution writes an audit row with the transcript, tool name, arguments, result and status. Reversible actions also write an inverse.
+The registry is `TOOL_SCHEMAS` in `backend/tools.py` — 59 tools. Every execution writes an audit row with the transcript, tool name, arguments, result and status. Reversible actions also write an inverse.
 
 ### Records and knowledge
 
@@ -228,7 +265,7 @@ The registry is `TOOL_SCHEMAS` in `backend/tools.py` — 53 tools. Every executi
 
 | Tool | What actually happens | Honest failure |
 |---|---|---|
-| `create_calendar_event` | Always writes a local `.ics` file and a database row **first**. Then tries the extension, then Google Calendar. If the bridge or Google fails, the local event remains and the reply says so. Undo removes the local row; the `.ics` file stays on disk. | Bridge failure returns `ok` based on the bridge result and includes the local file; Google rejection returns `ok: false` with the local event preserved. |
+| `create_calendar_event` | First checks real start/end overlaps in Google Calendar (when silently available) or the local event store. On a clash it returns `calendar_conflict` and writes nothing until "book anyway". Otherwise it writes a local `.ics` file and database row, then tries the extension and Google Calendar. Undo removes the local row; the `.ics` file stays on disk. | A real overlap names the clashing event and creates a `calendar_override` pending record; bridge failure includes the saved local file; Google rejection returns `ok: false` with the local event preserved. |
 | `list_calendar_events` | Extension → Google → local rows. The local path explicitly says Google is not connected. | Provider errors are reported, not replaced with fake events. |
 
 ### Google Workspace and browser-session tools
@@ -267,11 +304,26 @@ These tools call the native helper (`backend/macos_controller`) through `compute
 | `run_shortcut` | Runs a named Apple Shortcut via the native helper. | Missing shortcut or permission error is reported. |
 | `get_system_status` | Reads time, permissions, mouse position, active window, free disk and record counts. | Always returns a snapshot; individual fields may be empty when a permission is missing. |
 
+### Screen presence
+
+These tools capture the real screen with Apple Vision OCR (all displays when available), then use the connected model only where reasoning or translation is required. The OCR text and screenshot are returned for audit.
+
+| Tool | What actually happens | Honest failure |
+|---|---|---|
+| `invoice_total` | Finds number candidates and prefers a line labelled total/amount due/balance due. If OCR is ambiguous, it asks the connected model to pick the final payable amount; it never sums numbers itself. | `no_total_found`, `needs_review`, or `model_error`; `needs_setup` when a model is required but none is connected. |
+| `translate_screen` | OCRs the screen and sends only that text to ChatGPT/Gemini for translation into the requested language. | `no_text` if OCR is empty; `needs_setup` without a connected model; the original text is still returned. |
+| `screen_watch` | Starts a daemon thread that re-OCRs every 1.5–N seconds and emits progress events only for genuinely new text. Modes: `translate`, `read` (macOS `say`), `changes` (notification). One watch per user. | `already_running` if the same mode/language is active; capture failures are published as errors, never as new text. |
+| `what_changed_on_screen` | Compares the current OCR hash with the last snapshot and returns only added lines. | Zero changes is an honest empty result. |
+| `expense_from_screen` | Runs `invoice_total`, then calls the normal `log_expense` tool with the extracted amount, currency and a note saying where it came from. | If the amount is not numeric or the total is ambiguous → `needs_review`; no expense row is invented. |
+| `note_from_screen` | Saves the exact OCR text into a real Markdown note through `save_note`. | Capture or note failure is reported; the screenshot is returned when available. |
+
+`describe_screen` remains the vision-model tool for layout, charts and pictures. These screen tools are deterministic about OCR and explicit about which provider, if any, supplied a translation or extracted value.
+
 ### Automations, approvals and undo
 
 | Tool | What actually happens | Honest failure |
 |---|---|---|
-| `create_routine` | Validates every step against the 53-tool registry, computes the next occurrence from a natural-language schedule, and stores the routine. Approval defaults to the `routine_approval` setting (on). | Empty steps, unknown tool, or invalid schedule → `ok: false` with the reason. |
+| `create_routine` | Validates every step against the 59-tool registry, computes the next occurrence from a natural-language schedule, and stores the routine. Approval defaults to the `routine_approval` setting (on). | Empty steps, unknown tool, or invalid schedule → `ok: false` with the reason. |
 | `list_routines` | Returns routines, up to 25 recent runs, and pending approvals. | Empty lists are honest. |
 | `run_routine` | Runs now; if approval is required it creates an approval and returns `awaiting_approval`. Steps run sequentially and stop at the first failure. | Missing routine → `ok: false`; failed step → run recorded as `failed`. |
 | `delete_routine` | Deletes by id or exact name. | Not found → "I could not find that routine." |
@@ -283,7 +335,7 @@ These tools call the native helper (`backend/macos_controller`) through `compute
 
 | Tool | What actually happens | Honest failure |
 |---|---|---|
-| `run_integration` | Calls the real Slack, Discord, Telegram, Notion, GitHub, Jira, Linear or Spotify API with the stored token. Usage is logged. | `needs_setup` / `needs_config` when keys or config are missing; `network_error` on transport failure; provider-specific error otherwise. |
+| `run_integration` | Calls the real Slack, Discord, Telegram, Notion, GitHub, Jira, Linear or Spotify API with the stored token. First-class actions include Notion `create_task` / `append_page` / `get_page`, GitHub `create_pull` / `list_pulls` / `assign_issue`, and Linear `list_teams` / `update_issue` / `add_comment`. Usage is logged. | `needs_setup` / `needs_config` when keys or config are missing; `network_error` on transport failure; provider-specific error otherwise. |
 | `bridge_status` | Returns bridge connectivity, queued count, token preview and the 16 page capabilities. Can rotate the token. | Never claims connected just because a token exists. |
 | `mcp_status` | Reports the local MCP server URL, tool count, plugins, and can rotate its token. | Honest status object. |
 | `companion_pair` | Creates a single-use Telegram pairing code valid for 30 minutes. | No bot token → `needs_setup`. |
@@ -378,7 +430,7 @@ The Mac UI is a single-page app served at `/`. Every tab reads and writes the sa
 
 | Page | What the controls do |
 |---|---|
-| **Command center** | Text/voice commands, provider chip, connection chip, permission chip, hands-free toggle, wake-word toggle, retry, clear chat, speak/stop. Sends `POST /api/command` with history. |
+| **Command center** | Text/voice commands, provider chip, connection chip, permission chip, hands-free toggle, wake-word toggle, retry, clear chat, speak/stop. The "What Gravity is doing" panel streams real tool/bridge/screen events via SSE and renders the visible plan plus Confirm/Cancel for outward actions. Sends `POST /api/command` with history. |
 | **Computer** | Real screenshot, mouse move/click/right-click, type, key, scroll, open app, open URL, clipboard read/write, notification, permission status, reset/open permission panes. Each maps to a `/api/computer/*` or `/api/permissions/*` route. |
 | **Expenses** | List, add, delete, export CSV. |
 | **Tasks** | List, add, toggle complete, delete. Due tasks notify via the scheduler even with the UI closed. |
@@ -392,10 +444,11 @@ The Mac UI is a single-page app served at `/`. Every tab reads and writes the sa
 | **Remote companion** | Telegram bot status, pairing code, unlink, send a test message. |
 | **Phone** | Generate a pairing code, show the LAN URL, list/revoke devices, pause/resume remote control, arm lid-closed mode or keep awake. |
 | **MCP** | Server status, token reveal/rotate, tool/plugin listing, plugin template. |
-| **Settings** | Provider and model, account connections, voice in/out, email/SMTP, sheet webhook, Google project, update feed, vault status, permissions, profile/password, delete account. |
+| **Screen AI** | Invoice total, "what changed?", save OCR to a note, log an invoice expense, translate visible text, and start/stop live translate/read/changes watching. Every result shows the exact tool message. |
+| **Settings** | Provider and model, account connections, voice in/out, background & wake word (launch style, start at login, hands-free, hotkey, outward-action confirmation), email/SMTP, sheet webhook, Google project, update feed, vault status, permissions, profile/password, delete account. |
 | **Activity log** | The last 100 audit rows with source, tool, model and true status. |
 
-UI confirmations (`window.confirm`) exist for destructive local actions (delete expense/task/note/memory, disconnect account, rotate tokens, delete account). Routine and tool execution themselves are not re-prompted in the backend.
+UI confirmations (`window.confirm`) still exist for destructive **local** actions (delete expense/task/note/memory, disconnect account, rotate tokens, delete account). Outward-facing tool calls now have a real backend gate: see [Confirmations, plans and live progress](#confirmations-plans-and-live-progress). Scheduled routines bypass the spoken gate because the routine/approval flow already asked; every individual step still writes an audit row.
 
 ---
 
@@ -410,8 +463,11 @@ These run inside the server process, so they do not depend on a browser tab bein
 | Companion scheduler | 2 s | Long-polls Telegram `getUpdates` for users with a linked bot token, applies only enabled accounts, and routes message text through the same action path. |
 | Lid-closed helper | detached | Holds `pmset -a disablesleep 1` for the bounded window, checks battery every 20 s, reverts below the 20% guard, and deletes its state file when done. |
 | Mobile status polling | 15 s (phone) | Refreshes bridge/power/lid state, the activity feed and approvals, and flushes the outbox. |
+| Screen watch thread | 1.5–N s (per user) | Re-OCRs the real screen, compares hashes, and publishes only genuinely new text for translate/read/changes modes. One active watch per user; stop clears it. |
+| Progress bus | event-driven | `backend/progress.py` keeps the last 40 events and current plan per user, pushes to SSE subscribers, and sends 15 s keep-alives. It never changes a tool result. |
+| Native settings sync | 30 s | The Swift shell polls `/api/native/config` with its per-launch token so web Settings changes to launch style, hotkey, wake word and hands-free take effect without rebuilding. |
 
-The native app also watches its parent process (`GRAVITY_PARENT_PID`) and exits when the shell disappears, so a closed app does not leave an orphan server.
+The native app launches as an `LSUIElement` agent: no Dock icon, no window at launch, a status item that is always available, and no termination when the window closes. It watches its parent process (`GRAVITY_PARENT_PID`) and exits when the shell disappears, so a closed app does not leave an orphan server. Start-at-login uses `SMAppService` and reports honestly when macOS still needs approval in System Settings → General → Login Items &amp; Extensions.
 
 ---
 
@@ -431,6 +487,10 @@ The bridge is how Gravity uses the browser profile you are already signed into, 
 
 At-least-once delivery: the last delivered command stays in flight and is redelivered every 3 seconds (`REDELIVER_AFTER`) until the extension acknowledges it. The extension dedupes by command id. In-flight entries expire after 60 seconds (`INFLIGHT_TTL`). If nothing answers, the caller gets `bridge_timeout` — never a pretend success.
 
+### Real stage passthrough
+
+The extension posts `{stage, command_id, action, result, error}` to `POST /api/bridge/progress` at each real step. `bridge.set_stage()` records it, adds it to `/api/bridge/status` as `stage`, and publishes a `kind: "bridge"` event to the live progress stream. The Command page can therefore show "opening Gmail → composing → confirming" from the extension's own state. No stage is generated by the server, and a stage is not a success: only the final result from step 7 can set `ok: true`.
+
 ### Capabilities
 
 `gmail.search`, `gmail.inbox`, `gmail.read`, `gmail.send`, `gmail.reply`, `gmail.draft`, `docs.create`, `docs.append`, `docs.read`, `sheets.create`, `sheets.append`, `sheets.read`, `calendar.list`, `calendar.create`, `drive.search`, `whatsapp.send`.
@@ -446,6 +506,10 @@ Attachments are fetched through `GET /api/bridge/file`, which returns base64 for
 | "The local engine only understands concrete commands" | No connected model and no matching rule. | Connect an account in Settings, or use a concrete command. |
 | "… is not connected, so I used the built-in local intent engine" | The chosen provider was missing credentials or OAuth failed. | Reconnect the account; the notice names the failure. |
 | "… failed (…). Used the local intent engine instead." | The provider errored mid-request. | Retry, check the key/connection, or read the notice. |
+| `needs_confirmation` | An outward-facing tool is waiting. The summary names the exact action; nothing has happened. | Say "confirm" or press **Confirm** to execute once, or "cancel" to drop it. |
+| `calendar_conflict` | A real event overlaps the requested time. Nothing was created. | Say "book anyway" to override explicitly, or pick another time. |
+| `needs_setup` on Screen AI | Translation or visual reasoning needs a connected model. OCR still works. | Connect ChatGPT or Gemini in Settings → Accounts & connections. |
+| `no_total_found` / `needs_review` | OCR saw amounts but no reliable final total. | Check the OCR text shown with the result, or connect a model for disambiguation. |
 | `needs_setup: browser_bridge` | A Google tool needs either the extension or OAuth. | Install/connect the extension, or connect Google Workspace. |
 | `needs_setup: google_login` | The browser is open but not signed into Google. | Sign into the Google account in that Chrome profile. |
 | `needs_setup: browser` | No automatable browser was found. | Open Chrome, or grant Automation permission. |
@@ -453,6 +517,7 @@ Attachments are fetched through `GET /api/bridge/file`, which returns base64 for
 | `bridge_timeout` | The extension took longer than 45 seconds. | The action was **not** confirmed; check the tab. |
 | `permission_required` | macOS TCC denied Screen Recording / Accessibility / Automation. | Grant it in System Settings → Privacy & Security, then refresh. |
 | `needs_admin` | Lid-closed mode needs the Mac password. | Approve the prompt on the Mac, or press Arm again. |
+| Start-at-login shows as off | `SMAppService` registered the helper, but macOS has not approved it. | Approve Gravity AI in System Settings → General → Login Items & Extensions. The app does not claim it is enabled until macOS confirms. |
 | `needs_config` | An integration token exists but a required channel/repo/project is empty. | Fill the non-secret config on the Integrations page. |
 | `network_error` | A third-party API was unreachable. | Retry; check connectivity. |
 | `not_configured` | No update feed URL. | Set one, or ignore updates. |
@@ -468,7 +533,7 @@ These are real behaviors, not roadmap promises.
 
 1. **`confirm_computer_use` is not enforced.** The setting exists in `DEFAULT_SETTINGS`, but no backend tool path reads it. Desktop actions rely on macOS TCC and the user's own request.
 2. **`send_email` does not fall through when the extension says `needs_sign_in`.** It keeps a draft and reports `sent: false`. It does not then try OAuth or SMTP in the same turn.
-3. **`create_calendar_event` writes the local `.ics` before any remote attempt.** If the bridge or Google fails, the local event remains by design.
+3. **`create_calendar_event` writes the local `.ics` before any remote attempt, but only after the conflict check.** If the bridge or Google fails, the local event remains by design; an overlap is caught before any file is written.
 4. **`append_to_sheet` has no browser-extension path.** It requires Google OAuth plus a spreadsheet id, or an HTTPS webhook.
 5. **`create_sheet` undo mapping is nominal.** The spreadsheet lives in Google; the local undo entry cannot delete it.
 6. **Phone screenshot errors are JSON with HTTP 200.** The phone checks `response.ok` and treats the body as an image, so a `permission_required` failure can render as a broken image instead of the message. The status body still contains the truth.
@@ -482,12 +547,17 @@ These are real behaviors, not roadmap promises.
 14. **The local engine is intentionally narrow.** Free-form reasoning requires a connected model. This is a design choice, not a hidden fallback.
 15. **Bridge tokens and MCP tokens are stored in plain settings.** The extension and MCP client must present them, so they cannot be hashed like account sessions. Rotate them if exposed.
 16. **Routine steps stop at the first failure.** Later steps in that run are skipped and the run is recorded as `failed`.
+17. **True always-on keyword spotting is not bundled.** The native shell uses on-device `SFSpeechRecognizer` when macOS supports it and gates hands-free speech on "Hey/OK Gravity" before sending anything. A tiny Core ML keyword model would still be needed for sub-watt VAD/keyword spotting; no such model is shipped, and the app does not claim otherwise.
+18. **Start-at-login needs macOS approval.** `SMAppService` can register the helper, but macOS requires a person to approve it in Login Items & Extensions. The settings page reports the real state instead of assuming success.
+19. **Screen presence is polling, not a passive camera.** Live watch re-OCRs the screen on a timer and only sends changed text. Translation and visual reasoning require a connected model; without one the tools return `needs_setup` with the OCR text intact.
+20. **Bridge stage passthrough is wired but not live-verified here.** `POST /api/bridge/progress` and the extension's stage posts are implemented and unit-tested at the server boundary; a signed-in Chrome profile was not used to prove the full timeline in this environment.
+21. **Progress events are in-process.** The bus keeps the last events and current plan in memory, so a server restart clears them. The audit log is the durable record.
 
 ---
 
 ## Complete route map
 
-130 routes, grouped as the server registers them.
+142 application routes (plus FastAPI's `/openapi.json` and the `/static` mount), grouped as the server registers them.
 
 ### Auth (6)
 
@@ -518,12 +588,28 @@ These are real behaviors, not roadmap promises.
 | POST | `/api/voice/speak` | Synthesize audio (`say` or ElevenLabs). |
 | POST | `/api/voice/transcribe` | Whisper/Gemini transcription of an upload. |
 
-### Desktop and permissions (17)
+### Live progress, confirmation and screen presence (10)
+
+| Method | Route | Purpose |
+|---|---|---|
+| GET | `/api/progress` | Recent per-user events, current plan, pending confirmation, screen-watch status. |
+| GET | `/api/progress/stream` | SSE stream of the same events; accepts `?token=` for `EventSource`. |
+| GET | `/api/confirmation` | Whether a destructive action is waiting. |
+| POST | `/api/confirmation` | Approve or cancel it through the normal agent path. |
+| GET | `/api/screen/watch` | Screen-watch status and public session summary. |
+| POST | `/api/screen/watch` | Start, stop or query a translate/read/changes watcher. |
+| POST | `/api/screen/invoice` | OCR the real screen and extract the final payable amount. |
+| POST | `/api/screen/translate` | OCR + connected-model translation into a target language. |
+| POST | `/api/screen/changes` | Compare with the last OCR snapshot and return newly added text. |
+| POST | `/api/screen/note` | Save the exact OCR text as a real Markdown note. |
+
+### Desktop and permissions (18)
 
 | Method | Route | Purpose |
 |---|---|---|
 | GET | `/api/permissions` | TCC snapshot for the signed process. |
 | POST | `/api/native/permissions` | Native shell publishes its live grants. |
+| GET | `/api/native/config` | Native shell reads launch/wake/hotkey settings with its per-launch token. |
 | POST | `/api/permissions/request` | Trigger a permission request. |
 | POST | `/api/permissions/open/{pane}` | Open the relevant System Settings pane. |
 | GET | `/api/computer/status` | Active window, mouse, permission summary. |
@@ -559,13 +645,14 @@ These are real behaviors, not roadmap promises.
 | GET | `/api/mobile/devices` | Device list + LAN URL + keep-awake. |
 | DELETE | `/api/mobile/devices/{device_id}` | Revoke a device. |
 
-### Bridge (7)
+### Bridge (8)
 
 | Method | Route | Purpose |
 |---|---|---|
 | GET | `/api/bridge/hello` | Capability handshake. |
 | GET | `/api/bridge/poll` | Long-poll fallback. |
 | POST | `/api/bridge/result` | Extension posts a result. |
+| POST | `/api/bridge/progress` | Extension posts its real stage; mirrored into live progress. |
 | GET | `/api/bridge/file` | Base64 local file for attachments. |
 | GET | `/api/bridge/status` | Connectivity, token preview, setup snippet. |
 | POST | `/api/bridge/token/rotate` | Rotate the bridge token. |
@@ -654,13 +741,17 @@ These are real behaviors, not roadmap promises.
 ## Verify it yourself
 
 ```bash
-# Unit tests (no network required): OAuth, ID-token validation, provider choice,
-# local intents, tools, keep-awake parsing, routines, undo, remote pairing.
+# Unit tests (no network required): OAuth, provider choice, local intents, tools,
+# keep-awake, routines, undo, remote pairing, confirmations, calendar conflicts,
+# progress isolation, natural-language routine drafts and screen OCR helpers.
 python3 -m pytest -q
+
+# HTTP smoke test against a throwaway server and database (29 checks)
+python3 tests/smoke_server.py
 
 # Syntax checks
 python3 -m py_compile server.py backend/*.py
-node --check static/app.js
+for f in static/*.js extension/*.js; do node --check "$f"; done
 
 # Live health and phone page
 curl -s http://127.0.0.1:8765/api/health

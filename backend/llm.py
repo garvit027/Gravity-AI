@@ -23,7 +23,7 @@ from typing import Any, Optional
 
 import httpx
 
-from backend import conversation, db, memory as memory_engine, oauth_google, oauth_openai
+from backend import conversation, db, memory as memory_engine, oauth_google, oauth_openai, planner, progress
 from backend.secrets_store import get_key
 from backend.tools import TOOL_SCHEMAS, ToolContext, execute_tool
 
@@ -280,10 +280,12 @@ def _history_messages(history: Optional[list[dict]]) -> list[dict]:
 
 def _final_result(text: str, actions: list[dict], config: dict, ctx: ToolContext,
                   notice: str = "") -> dict:
+    plan = progress.plan(ctx.user_id)
     return {
         "reply": text.strip() or "I finished the action.",
         "spoken_response": text.strip() or "Done.",
         "actions": actions,
+        "plan": plan if plan.get("steps") else None,
         "provider": config["provider"],
         "provider_label": config["label"],
         "model": config["model"] if config["provider"] != "local" else "local-rules",
@@ -299,6 +301,10 @@ async def run_agent(user_id: int, text: str, history: Optional[list[dict]] = Non
     if user_name:
         settings["_name"] = user_name
     ctx = ToolContext(user_id=user_id, transcript=text, source=source, settings=settings)
+    progress.clear(user_id)
+    compound_plan = planner.plan_for(text)
+    if compound_plan:
+        progress.publish_plan(user_id, compound_plan, source="voice")
 
     # Durable facts stated in this turn survive even if the model never asks to
     # remember them. The store deduplicates, so an explicit remember tool call
@@ -315,7 +321,8 @@ async def run_agent(user_id: int, text: str, history: Optional[list[dict]] = Non
     pending = conversation.handle_pending(ctx, text)
     if pending:
         return _final_result(pending["reply"], pending["actions"], config, ctx)
-    started = conversation.maybe_start(ctx, text) or conversation.maybe_start_doc(ctx, text)
+    started = (conversation.maybe_start(ctx, text) or conversation.maybe_start_doc(ctx, text)
+               or conversation.maybe_start_routine(ctx, text))
     if started:
         return _final_result(started["reply"], started["actions"], config, ctx)
 
@@ -906,6 +913,52 @@ def _local_agent(ctx: ToolContext, text: str, history: Optional[list[dict]] = No
 
     if any(phrase in lower for phrase in ["system status", "battery", "permissions", "what time is it", "active app"]):
         run("get_system_status", {})
+        return _final_result(" ".join(spoken), actions, config, ctx)
+
+    if any(phrase in lower for phrase in ["invoice total", "total of the invoice", "total on the invoice",
+                                           "what's the total", "what is the total", "total on screen",
+                                           "how much is the bill", "amount due on screen"]):
+        run("invoice_total", {})
+        return _final_result(" ".join(spoken), actions, config, ctx)
+
+    if any(phrase in lower for phrase in ["log this invoice", "expense from screen", "log the bill on screen",
+                                           "save this invoice as an expense"]):
+        run("expense_from_screen", {})
+        return _final_result(" ".join(spoken), actions, config, ctx)
+
+    if any(phrase in lower for phrase in ["save the screen to a note", "save what's on screen",
+                                           "note down the screen", "save this page as a note"]):
+        title_match = re.search(r"\b(?:called|named|titled)\s+(.+)$", text, re.I)
+        run("note_from_screen", {"title": title_match.group(1).strip(" .") if title_match else ""})
+        return _final_result(" ".join(spoken), actions, config, ctx)
+
+    translate_match = re.match(
+        r"^(?:please\s+)?(?:translate|live translate|start translating)\s+(?:the\s+)?(?:screen|page|book|text)?"
+        r"\s*(?:into|to|in)\s+([A-Za-z ]{2,24})$", text, re.I)
+    if translate_match:
+        run("translate_screen", {"target_language": translate_match.group(1).strip()})
+        return _final_result(" ".join(spoken), actions, config, ctx)
+
+    if any(phrase in lower for phrase in ["start live translation", "translate as i read",
+                                           "translate the book as i read", "live translate the screen"]):
+        language_match = re.search(r"\b(?:into|to|in)\s+([A-Za-z ]{2,24})$", text, re.I)
+        run("screen_watch", {"action": "start", "mode": "translate",
+                             "language": language_match.group(1).strip() if language_match else "hi"})
+        return _final_result(" ".join(spoken), actions, config, ctx)
+
+    if any(phrase in lower for phrase in ["read the new text aloud", "read my screen aloud",
+                                           "start screen reader", "read as i scroll"]):
+        run("screen_watch", {"action": "start", "mode": "read"})
+        return _final_result(" ".join(spoken), actions, config, ctx)
+
+    if any(phrase in lower for phrase in ["stop screen watch", "stop live translation", "stop translating",
+                                           "stop reading my screen"]):
+        run("screen_watch", {"action": "stop"})
+        return _final_result(" ".join(spoken), actions, config, ctx)
+
+    if any(phrase in lower for phrase in ["what changed on screen", "what's new on screen",
+                                           "what is new on screen", "screen changes"]):
+        run("what_changed_on_screen", {})
         return _final_result(" ".join(spoken), actions, config, ctx)
 
     if any(phrase in lower for phrase in ["what's on my screen", "what is on my screen", "read the screen",

@@ -8,6 +8,7 @@ const DEFAULT_BASE = 'http://127.0.0.1:8765';
 const DISPATCH_DEADLINE = 32000;  // must stay under the server's bridge timeout
 let polling = false;
 let lastError = '';
+let currentCommand = {};
 
 async function settings() {
   const stored = await chrome.storage.local.get(['baseUrl', 'token']);
@@ -38,6 +39,16 @@ function sleep(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
 // chrome.storage.local instead of disappearing with a suspended worker.
 function stage(name) {
   try { chrome.storage.local.set({ stage: name, stageAt: Date.now() }); } catch (error) { /* ignore */ }
+  // Mirror the real stage to the Mac so the chat bubble can show live progress
+  // ("opening Gmail", "composing", "confirming") instead of a frozen spinner.
+  api('/api/bridge/progress', {
+    method: 'POST',
+    body: JSON.stringify({
+      stage: name,
+      command_id: currentCommand.id || '',
+      action: currentCommand.action || '',
+    }),
+  }).catch(() => { /* diagnostics must never break a real action */ });
 }
 
 // Dedupe: if the server re-delivers a command (because a suspended worker lost
@@ -323,6 +334,7 @@ async function dispatch(command) {
 }
 
 async function handleCommand(command) {
+  currentCommand = command || {};
   const entry = await handledEntry(command.id);
   if (entry && entry.result) {
     return replayResult(command, entry.result);

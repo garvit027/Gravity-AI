@@ -5,6 +5,7 @@ import AVFoundation
 import ApplicationServices
 import Carbon
 import UserNotifications
+import ServiceManagement
 
 final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate,
     WKUIDelegate, SFSpeechRecognizerDelegate, NSSpeechSynthesizerDelegate {
@@ -25,9 +26,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
     private var statusItem: NSStatusItem?
     private var menuBarMode = false
+    private var registeredHotkey = ""
     private var hotKeyRef: EventHotKeyRef?
     private var hotKeyEventHandler: EventHandlerRef?
     private var wakeWordListening = false
+    private var settingsSyncTimer: Timer?
+    private var loginApprovalNotified = false
     private let defaultHotkey: UInt32 = 49   // VK_SPACE
     private let cmdShiftMask: UInt32 = 0x02000000 | 0x01000000 // cmd | shift
 
@@ -46,9 +50,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     // MARK: - Lifecycle
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.regular)
         let defaults = UserDefaults.standard
-        menuBarMode = defaults.string(forKey: "gravity.menu_bar_mode") == "on"
+        // Gravity is an agent by default: the engine, schedulers and screen
+        // watch keep running with no Dock icon or visible window. Set
+        // gravity.start_visible to "on" only if you explicitly want a window.
+        menuBarMode = defaults.string(forKey: "gravity.start_visible") != "on"
+        NSApp.setActivationPolicy(menuBarMode ? .accessory : .regular)
         buildMenu()
         buildWindow()
         startServer()
@@ -62,13 +69,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             RunLoop.main.add(permissionTimer, forMode: .common)
         }
         registerGlobalHotkey(defaults.string(forKey: "gravity.global_hotkey") ?? "cmd+shift+space")
+        // The status item is always present in background mode; it is the way
+        // back to the UI when no Dock icon exists.
+        buildStatusItem()
         if menuBarMode {
-            buildStatusItem()
             window.orderOut(nil)
         } else {
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
         }
+        settingsSyncTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+            self?.syncNativeSettings()
+        }
+        if let settingsSyncTimer {
+            RunLoop.main.add(settingsSyncTimer, forMode: .common)
+        }
+        syncNativeSettings()
         if defaults.bool(forKey: "gravity.wake_word_enabled") && defaults.bool(forKey: "gravity.always_listening") {
             wakeWordListening = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
@@ -91,10 +107,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         refreshNotificationStatus()
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    // Closing the window must never kill the assistant: routines, reminders,
+    // the bridge and the screen watch all live in the background process.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationWillTerminate(_ notification: Notification) {
         permissionTimer?.invalidate()
+        settingsSyncTimer?.invalidate()
         stopRecognition()
         if let hotKeyRef {
             UnregisterEventHotKey(hotKeyRef)
@@ -188,8 +207,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         window.minSize = NSSize(width: 980, height: 700)
         window.contentView = webView
         window.center()
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        // Creating the window must not show it. Visibility is an explicit user
+        // action (status item, global hotkey or Dock reopen).
     }
 
     // MARK: - Backend
@@ -312,6 +331,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         if let url = URL(string: "http://127.0.0.1:\(port)/") {
             webView.load(URLRequest(url: url))
         }
+        syncNativeSettings()
+    }
+
+    /// Web settings are authoritative. The native shell polls them so toggles
+    /// in Settings → Voice actually change the background listener and hotkey.
+    private func syncNativeSettings() {
+        guard let url = URL(string: "http://127.0.0.1:\(port)/api/native/config") else { return }
+        var request = URLRequest(url: url)
+        request.setValue(bridgeToken, forHTTPHeaderField: "x-gravity-bridge")
+        URLSession.shared.dataTask(with: request) { data, _, _ in
+            guard let data,
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+            DispatchQueue.main.async {
+                let wakeEnabled = object["wake_word_enabled"] as? String ?? "on"
+                let always = object["always_listening"] as? String ?? "off"
+                let shouldListen = wakeEnabled != "off" && (always == "on" || always == "true")
+                if shouldListen != self.wakeWordListening {
+                    self.wakeWordListening = shouldListen
+                    if shouldListen {
+                        self.startRecognition()
+                    } else {
+                        self.stopRecognition()
+                    }
+                }
+                if let hotkey = object["global_hotkey"] as? String, !hotkey.isEmpty {
+                    self.registerGlobalHotkey(hotkey)
+                }
+                let startLogin = object["start_at_login"] as? String ?? "off"
+                self.updateLoginItem(startLogin == "on" || startLogin == "true")
+            }
+        }.resume()
+    }
+
+    /// Start-at-login uses Apple's supported SMAppService API. macOS requires
+    /// the person to approve the helper once in Login Items & Extensions; we
+    /// surface that honestly instead of claiming it is already enabled.
+    private func updateLoginItem(_ enabled: Bool) {
+        guard #available(macOS 13.0, *) else { return }
+        let service = SMAppService.mainApp
+        guard enabled else {
+            if service.status == .enabled {
+                try? service.unregister()
+            }
+            loginApprovalNotified = false
+            return
+        }
+        guard service.status == .notRegistered else {
+            if service.status == .requiresApproval && !loginApprovalNotified {
+                loginApprovalNotified = true
+                sendError("To start Gravity at login, approve it in System Settings → General → Login Items & Extensions.")
+            }
+            return
+        }
+        do {
+            try service.register()
+            if service.status == .requiresApproval {
+                loginApprovalNotified = true
+                sendError("Approve Gravity in System Settings → General → Login Items & Extensions to start at login.")
+            }
+        } catch {
+            print("[gravity] Could not register login item: \(error.localizedDescription)")
+        }
     }
 
     // MARK: - WebKit
@@ -364,6 +445,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             startRecognition()
         case "stopListening":
             stopRecognition()
+        case "setWakeWord":
+            wakeWordListening = body["enabled"] as? Bool ?? true
+            if wakeWordListening { startRecognition() } else { stopRecognition() }
+        case "setHandsFree":
+            let enabled = body["enabled"] as? Bool ?? false
+            wakeWordListening = enabled
+            if enabled { startRecognition() } else { stopRecognition() }
         case "speak":
             let text = body["text"] as? String ?? ""
             speakNative(text, voice: body["voice"] as? String ?? "", wordsPerMinute: body["rate"] as? Int ?? 180)
@@ -425,6 +513,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         SFSpeechRecognizer.requestAuthorization { _ in self.publishPermissions(force: true) }
     }
 
+    /// Native wake gate. When always-listening is on, nothing is sent to the
+    /// chat unless the recognizer actually heard "gravity" (optionally with
+    /// "hey"/"ok"). Recognition itself is on-device when macOS supports it.
+    private func stripWakePrefix(_ text: String) -> (matched: Bool, command: String) {
+        // Allow a few leading filler words ("um, gravity ...") but never match
+        // the wake word in the middle of an unrelated sentence.
+        let pattern = "^\\s*(?:\\S+\\s+){0,3}?(?:(?:hey|hi|ok|okay|yo)\\s+)?gravity[\\s,:.\\-]*"
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else {
+            return (false, text)
+        }
+        let range = NSRange(text.startIndex..., in: text)
+        guard let match = regex.firstMatch(in: text, options: [], range: range),
+              let swiftRange = Range(match.range, in: text) else {
+            return (false, text)
+        }
+        return (true, String(text[swiftRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    private func restartAlwaysListening() {
+        guard wakeWordListening else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            guard let self, self.wakeWordListening else { return }
+            self.startRecognition()
+        }
+    }
+
     private func startRecognition() {
         if audioEngine.isRunning { stopRecognition() }
         isStopping = false
@@ -459,9 +573,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
         recognitionTask?.cancel()
         recognitionTask = nil
+        let alwaysOn = wakeWordListening
         recognitionRequest = SFSpeechAudioBufferRecognitionRequest()
         guard let request = recognitionRequest else { return }
         request.shouldReportPartialResults = true
+        // Wake-word gating must work with no network. When this Mac supports
+        // on-device recognition we require it; when it does not, we still run
+        // the native wake gate but never claim the audio stayed local.
+        if #available(macOS 11.0, *) {
+            request.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition
+        }
+        request.contextualStrings = ["Gravity", "Hey Gravity", "OK Gravity", "confirm", "cancel",
+                                     "send it", "book anyway", "create it", "stop listening"]
 
         let input = audioEngine.inputNode
         let format = input.outputFormat(forBus: 0)
@@ -484,26 +607,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         }
 
         var lastText = ""
+        var wakeMatched = false
+        var commandSent = false
         recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
             guard let self else { return }
             if let result {
                 lastText = result.bestTranscription.formattedString
-                DispatchQueue.main.async {
-                    self.sendTranscript(lastText, final: result.isFinal)
-                }
-                if result.isFinal {
-                    DispatchQueue.main.async { self.stopRecognition(silent: true) }
+                if alwaysOn {
+                    // Background mode is gated: ordinary conversation is never
+                    // sent to the assistant. Only text after "gravity" is.
+                    let gate = self.stripWakePrefix(lastText)
+                    if wakeMatched || gate.matched {
+                        wakeMatched = true
+                        let command = gate.matched ? gate.command : lastText
+                        if !command.isEmpty && !commandSent {
+                            commandSent = true
+                            DispatchQueue.main.async {
+                                self.sendTranscript(command, final: true)
+                                self.stopRecognition(silent: true)
+                                self.restartAlwaysListening()
+                            }
+                        }
+                    }
+                } else {
+                    DispatchQueue.main.async {
+                        self.sendTranscript(lastText, final: result.isFinal)
+                    }
+                    if result.isFinal {
+                        DispatchQueue.main.async { self.stopRecognition(silent: true) }
+                    }
                 }
             }
             if let error {
                 DispatchQueue.main.async {
-                    if !self.isStopping {
+                    if commandSent || self.isStopping {
+                        self.stopRecognition(silent: true)
+                    } else if alwaysOn {
+                        // Silence/noise in hands-free mode is routine, not an error
+                        // worth interrupting the user. Re-arm quietly.
+                        self.stopRecognition(silent: true)
+                        self.restartAlwaysListening()
+                    } else {
                         self.sendTranscript(lastText, final: lastText.isEmpty ? false : true)
                         if lastText.isEmpty {
                             self.sendError("I did not catch that. \(error.localizedDescription)")
                         }
+                        self.stopRecognition(silent: true)
                     }
-                    self.stopRecognition(silent: true)
                 }
             }
         }
@@ -637,10 +787,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             self.requestPermission("screen", openSettings: false)
         }
         let defaults = UserDefaults.standard
-        menuBarMode = defaults.string(forKey: "gravity.menu_bar_mode") == "on"
-        if menuBarMode {
-            buildStatusItem()
-        }
+        menuBarMode = defaults.string(forKey: "gravity.start_visible") != "on"
+        // The status item is created once at launch; rebuilding it would leave
+        // two icons in the menu bar after a permissions reset.
         registerGlobalHotkey(defaults.string(forKey: "gravity.global_hotkey") ?? "cmd+shift+space")
         if defaults.bool(forKey: "gravity.wake_word_enabled") && defaults.bool(forKey: "gravity.always_listening") {
             wakeWordListening = true
@@ -823,6 +972,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     // MARK: - Global hotkey
 
     private func registerGlobalHotkey(_ spec: String) {
+        if registeredHotkey == spec { return }
+        if let hotKeyRef { UnregisterEventHotKey(hotKeyRef) }
+        if let hotKeyEventHandler { RemoveEventHandler(hotKeyEventHandler) }
+        registeredHotkey = spec
         let (modifiers, keyCode) = parseHotkey(spec)
         var hotKeyID = EventHotKeyID()
         hotKeyID.signature = OSType(0x47726176) // 'Grav'

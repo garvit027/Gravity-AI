@@ -12,6 +12,7 @@ import asyncio
 import argparse
 import json
 import os
+import queue
 import re
 import secrets
 import threading
@@ -23,7 +24,7 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -44,9 +45,9 @@ if os.environ.get("GRAVITY_DISABLE_ENV_FILES", "").lower() not in {"1", "true", 
         protected=_ORIGINAL_ENV,
     )
 
-from backend import (bridge, companion, db, integrations, keepawake, knowledge_store, llm, mcp,
-                     memory, native_bridge, oauth_google, oauth_openai, remote, routines, undo,
-                     updates, vault, vision, voice, workspace_browser)
+from backend import (bridge, companion, db, guard, integrations, keepawake, knowledge_store, llm, mcp,
+                     memory, native_bridge, oauth_google, oauth_openai, progress, remote, routines,
+                     screen_presence, undo, updates, vault, vision, voice, workspace_browser)
 from backend.computer_control import controller
 from backend.reminders import scheduler as reminder_scheduler
 from backend.secrets_store import (SECRET_KEYS, all_secret_keys, delete_secret, get_key,
@@ -291,6 +292,30 @@ class CompanionNotifyBody(BaseModel):
 class VisionBody(BaseModel):
     prompt: str = ""
     display: Optional[int] = None
+
+
+class ConfirmationBody(BaseModel):
+    approve: bool = True
+
+
+class BridgeProgressBody(BaseModel):
+    stage: str = ""
+    command_id: str = ""
+    action: str = ""
+    result: str = ""
+    error: str = ""
+
+
+class ScreenWatchBody(BaseModel):
+    action: str = "status"
+    mode: str = "translate"
+    language: str = "hi"
+    interval: float = 5
+
+
+class ScreenTranslateBody(BaseModel):
+    target_language: str = "hi"
+    text: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -736,6 +761,95 @@ async def command(body: CommandBody, user: dict = Depends(current_user)):
     return result
 
 
+# ---------------------------------------------------------------------------
+# Live progress, visible plans and spoken confirmations
+# ---------------------------------------------------------------------------
+
+@app.get("/api/progress")
+def progress_snapshot(limit: int = 40, user: dict = Depends(current_user)):
+    return {
+        "events": progress.recent(user["id"], limit),
+        "plan": progress.plan(user["id"]),
+        "confirmation": guard.pending(user["id"]),
+        "screen_watch": screen_presence.watch_status(user["id"]),
+    }
+
+
+@app.get("/api/progress/stream")
+async def progress_stream(user: dict = Depends(current_user)):
+    """Server-sent events for the chat bubble. Auth works via ?token= too."""
+    subscriber = progress.subscribe(user["id"])
+
+    async def events():
+        try:
+            for event in progress.recent(user["id"], 8):
+                yield f"data: {json.dumps(event)}\n\n"
+            while True:
+                try:
+                    event = await asyncio.to_thread(subscriber.get, True, 15)
+                except queue.Empty:
+                    yield ": keep-alive\n\n"
+                    continue
+                yield f"data: {json.dumps(event)}\n\n"
+        finally:
+            progress.unsubscribe(user["id"], subscriber)
+
+    return StreamingResponse(events(), media_type="text/event-stream", headers={
+        "Cache-Control": "no-cache", "X-Accel-Buffering": "no",
+    })
+
+
+@app.get("/api/confirmation")
+def confirmation_status(user: dict = Depends(current_user)):
+    pending = guard.pending(user["id"])
+    return {"pending": bool(pending), "confirmation": pending}
+
+
+@app.post("/api/confirmation")
+async def confirmation_decide(body: ConfirmationBody, user: dict = Depends(current_user)):
+    word = "confirm" if body.approve else "cancel"
+    result = await llm.run_agent(user["id"], word, source="ui", user_name=user.get("name", ""))
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Screen presence: OCR invoice totals, translation and live watching
+# ---------------------------------------------------------------------------
+
+@app.get("/api/screen/watch")
+def screen_watch_status(user: dict = Depends(current_user)):
+    return screen_presence.watch_status(user["id"])
+
+
+@app.post("/api/screen/watch")
+def screen_watch_control(body: ScreenWatchBody, user: dict = Depends(current_user)):
+    if body.action == "stop":
+        return screen_presence.stop_watch(user["id"])
+    if body.action == "status":
+        return screen_presence.watch_status(user["id"])
+    return screen_presence.start_watch(user["id"], body.mode, body.language, body.interval)
+
+
+@app.post("/api/screen/invoice")
+def screen_invoice(user: dict = Depends(current_user)):
+    return screen_presence.invoice_total(user["id"])
+
+
+@app.post("/api/screen/translate")
+def screen_translate(body: ScreenTranslateBody, user: dict = Depends(current_user)):
+    return screen_presence.translate_screen(user["id"], body.target_language, body.text)
+
+
+@app.post("/api/screen/changes")
+def screen_changes(user: dict = Depends(current_user)):
+    return screen_presence.what_changed(user["id"])
+
+
+@app.post("/api/screen/note")
+def screen_note(title: str = "", user: dict = Depends(current_user)):
+    return screen_presence.note_from_screen(user["id"], title)
+
+
 @app.post("/api/reminders/run")
 def run_reminders(user: dict = Depends(current_user)):
     fired = reminder_scheduler.run_once()
@@ -1058,6 +1172,24 @@ async def native_permissions(request: Request):
     return {"ok": True}
 
 
+@app.get("/api/native/config")
+def native_config(request: Request):
+    """Native-shell preferences, readable only by the app that launched us."""
+    token = request.headers.get("x-gravity-bridge", "") or _bearer(request)
+    if not native_bridge.allowed(token):
+        raise HTTPException(status_code=401, detail="Invalid native bridge token")
+    user_id = db.primary_user_id()
+    settings = db.get_settings(user_id) if user_id else db.DEFAULT_SETTINGS
+    return {
+        "menu_bar_mode": settings.get("menu_bar_mode", "off"),
+        "start_at_login": settings.get("start_at_login", "off"),
+        "wake_word_enabled": settings.get("wake_word_enabled", "on"),
+        "always_listening": settings.get("always_listening", "off"),
+        "global_hotkey": settings.get("global_hotkey", "cmd+shift+space"),
+        "destructive_confirmation": settings.get("destructive_confirmation", "on"),
+    }
+
+
 @app.post("/api/permissions/request")
 def request_permissions(user: dict = Depends(current_user)):
     result = controller.request_permissions()
@@ -1202,6 +1334,13 @@ def bridge_result(body: BridgeResultBody, request: Request):
     user_id = _bridge_user(request)
     ok = bridge.submit(user_id, body.id, body.result)
     return {"ok": ok}
+
+
+@app.post("/api/bridge/progress")
+def bridge_progress(body: BridgeProgressBody, request: Request):
+    user_id = _bridge_user(request)
+    bridge.touch(user_id)
+    return {"ok": True, "stage": bridge.set_stage(user_id, body.model_dump())}
 
 
 @app.get("/api/bridge/file")

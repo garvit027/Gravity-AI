@@ -122,7 +122,7 @@ swiftc -O "$ROOT/native/GravityAI.swift" \
   -o "$CONTENTS/MacOS/GravityAI" \
   -framework Cocoa -framework WebKit -framework Speech \
   -framework AVFoundation -framework ApplicationServices \
-  -framework Carbon -framework UserNotifications
+  -framework Carbon -framework UserNotifications -framework ServiceManagement
 
 cp "$ROOT/native/Info.plist" "$CONTENTS/Info.plist"
 

@@ -14,7 +14,7 @@ import time
 from datetime import datetime
 from typing import Optional
 
-from backend import db
+from backend import db, guard, progress
 from backend.tools import ToolContext, execute_tool
 
 PENDING_TTL = 20 * 60  # seconds
@@ -36,7 +36,8 @@ def _action(name: str, args: dict, result: dict) -> dict:
         "status": result.get("status", "success" if result.get("ok") else "error"),
         "message": result.get("message", ""), "data": result.get("data"),
         "file": result.get("file"), "preview_url": result.get("preview_url"),
-        "needs_setup": result.get("needs_setup"),
+        "needs_setup": result.get("needs_setup"), "confirmation": result.get("confirmation"),
+        "conflicts": result.get("conflicts"),
     }
 
 
@@ -145,6 +146,26 @@ def maybe_start(ctx: ToolContext, text: str) -> Optional[dict]:
     )
 
 
+def maybe_start_routine(ctx: ToolContext, text: str) -> Optional[dict]:
+    """Draft a scheduled routine from plain speech, then ask before saving."""
+    from backend import routines
+
+    draft = routines.parse_request(text)
+    if not draft:
+        return None
+    db.set_pending_action(ctx.user_id, {"kind": "routine", "stage": "confirm", "draft": draft,
+                                        "created_at": time.time()})
+    progress.publish_plan(ctx.user_id, [{
+        "tool": draft["steps"][0]["tool"],
+        "label": draft["summary"],
+        "destructive": draft["steps"][0]["tool"] in {"send_email", "run_integration"},
+    }], source="routine")
+    return _reply(
+        f"Plan: {draft['summary']}. It will first ask for your approval at run time. "
+        "Say \"create it\" to save the routine, or \"cancel\" to drop it."
+    )
+
+
 def maybe_start_doc(ctx: ToolContext, text: str) -> Optional[dict]:
     lower = text.lower().strip()
     doc_match = re.match(r"^(?:please\s+)?(?:create|make|start|new)\s+(?:a\s+|an\s+)?(?:new\s+)?"
@@ -174,7 +195,12 @@ def _finish_email(ctx: ToolContext, pending: dict, send: bool) -> dict:
     subject = pending.get("subject") or _subject_from(pending.get("body", ""))
     body = pending.get("body") or _body_from("", "")
     tool = "send_email" if send else "draft_email"
-    result = execute_tool(tool, {"to": to, "subject": subject, "body": body}, ctx)
+    args = {"to": to, "subject": subject, "body": body}
+    # The slot-filling flow already asked "say send it to confirm". Do not ask
+    # the same question twice; the generic guard covers model-initiated sends.
+    if send:
+        args["confirmed"] = True
+    result = execute_tool(tool, args, ctx)
     _clear(ctx.user_id)
 
     action = _action(tool, {"to": to, "subject": subject, "body": body}, result)
@@ -202,12 +228,49 @@ def execute_pending(ctx: ToolContext, pending: dict) -> dict:
         return _reply(result.get("message") or "Created the spreadsheet.", [action])
     if kind == "email":
         return _finish_email(ctx, pending, send=pending.get("mode") == "send")
+    if kind == "routine":
+        draft = pending.get("draft") or {}
+        result = execute_tool("create_routine", {
+            "name": draft.get("name", "Gravity routine"),
+            "schedule": draft.get("schedule", ""),
+            "steps": draft.get("steps") or [],
+        }, ctx)
+        _clear(ctx.user_id)
+        action = _action("create_routine", draft, result)
+        return _reply(result.get("message") or "Routine saved.", [action])
     _clear(ctx.user_id)
     return _reply("I dropped that pending action.")
 
 
+def _handle_confirmation(ctx: ToolContext, text: str) -> Optional[dict]:
+    """A model/tool proposed an outward action; wait for a spoken yes or no."""
+    proposed = guard.pending(ctx.user_id)
+    if not proposed:
+        return None
+    verdict = guard.verdict(text)
+    if verdict == "cancel":
+        guard.cancel(ctx.user_id)
+        return _reply("Cancelled. Nothing was sent, posted or created.")
+    if verdict == "confirm":
+        payload = guard.consume(ctx.user_id)
+        if not payload:
+            return None
+        args = dict(payload.get("args") or {})
+        args["confirmed"] = True
+        result = execute_tool(str(payload.get("tool") or ""), args, ctx)
+        action = _action(str(payload.get("tool") or ""), args, result)
+        return _reply(result.get("message") or "Done.", [action])
+    if _looks_like_new_command(text):
+        guard.cancel(ctx.user_id)
+        return None
+    return _reply(f"Say \"confirm\" to {proposed.get('summary', 'go ahead')}, or \"cancel\" to stop. Nothing has happened yet.")
+
+
 def handle_pending(ctx: ToolContext, text: str) -> Optional[dict]:
     """Consume a reply to Gravity's previous slot-filling question."""
+    confirmation = _handle_confirmation(ctx, text)
+    if confirmation:
+        return confirmation
     pending = db.get_pending_action(ctx.user_id)
     if not pending:
         return None
@@ -223,6 +286,31 @@ def handle_pending(ctx: ToolContext, text: str) -> Optional[dict]:
         return _reply("Okay, I stopped that. Nothing was sent.")
 
     kind = pending.get("kind")
+
+    if kind == "calendar_override":
+        override = lower in AFFIRMATIVE or lower.startswith(("book", "create", "save", "yes"))
+        if override:
+            args = dict(pending.get("args") or {})
+            args["ignore_conflict"] = True
+            args["confirmed"] = True
+            result = execute_tool("create_calendar_event", args, ctx)
+            _clear(ctx.user_id)
+            action = _action("create_calendar_event", args, result)
+            return _reply(result.get("message") or "Done.", [action])
+        if lower in NEGATIVE or _looks_like_new_command(text):
+            _clear(ctx.user_id)
+            return _reply("Okay, I left the calendar alone.") if lower in NEGATIVE else None
+        return _reply("Say \"book anyway\" to create it despite the conflict, or \"cancel\" to stop.")
+
+    if kind == "routine" and stage == "confirm":
+        saving = (lower in AFFIRMATIVE or lower.startswith(("create", "save", "make it", "set it"))
+                  or lower.startswith("yes"))
+        if saving:
+            return execute_pending(ctx, pending)
+        if lower in NEGATIVE or _looks_like_new_command(text):
+            _clear(ctx.user_id)
+            return _reply("Okay, I did not save that routine.") if lower in NEGATIVE else None
+        return _reply("Say \"create it\" to save the routine, or \"cancel\" to drop it.")
 
     if kind == "email":
         if stage == "recipient":

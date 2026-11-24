@@ -145,6 +145,16 @@ def main() -> int:
         bob_rows = bob_expenses.get("items", [])
         check("second user cannot see first user's records", len(bob_rows) == 0, bob_rows)
 
+        status, live = alice.call("GET", "/api/progress")
+        check("live progress endpoint", status == 200 and isinstance(live.get("events"), list)
+              and "confirmation" in live and "plan" in live, live)
+
+        status, pending = alice.call("GET", "/api/confirmation")
+        check("confirmation status is honest", status == 200 and pending.get("pending") is False, pending)
+
+        status, watch = alice.call("GET", "/api/screen/watch")
+        check("screen watch status is honest", status == 200 and watch.get("running") is False, watch)
+
         status, settings = alice.call("GET", "/api/settings")
         check("settings payload", status == 200 and settings["values"]["provider"] == "local")
         check("effective provider is reported", settings.get("effective_provider") == "local", settings.get("effective_provider"))
@@ -207,8 +217,8 @@ def main() -> int:
         gmail_actions = gmail.get("actions", [])
         check("gmail search does not fake success",
               status == 200 and gmail_actions and gmail_actions[0]["ok"] is False
-              and gmail_actions[0].get("needs_setup") == "google"
-              and "Google Workspace" in str(gmail_actions[0].get("message", "")),
+              and gmail_actions[0].get("needs_setup") == "browser_bridge"
+              and "browser extension" in str(gmail_actions[0].get("message", "")),
               gmail_actions)
 
         status, permissions = alice.call("GET", "/api/permissions")

@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Optional
@@ -17,9 +18,9 @@ from urllib.parse import quote_plus
 
 import httpx
 
-from backend import (bridge, browser_actions, db, google_api, integrations, knowledge_store,
-                     memory as memory_engine, oauth_google, oauth_openai, ocr, undo, updates,
-                     vision, workspace_browser)
+from backend import (bridge, browser_actions, calendar_check, db, google_api, guard, integrations, knowledge_store,
+                     memory as memory_engine, oauth_google, oauth_openai, ocr, progress, screen_presence,
+                     undo, updates, vision, workspace_browser)
 from backend.computer_control import controller
 from backend.secrets_store import get_key
 
@@ -833,6 +834,77 @@ TOOL_SCHEMAS = [
             }
         }
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "invoice_total",
+            "description": ("Read the total payable from an invoice or bill currently open on screen using OCR; "
+                            "uses the connected model only when the amount is ambiguous."),
+            "parameters": {"type": "object", "properties": {
+                "hint": {"type": "string", "description": "Optional context such as 'invoice total'"}
+            }}
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "translate_screen",
+            "description": ("Translate the text currently visible on screen into another language using the "
+                            "connected model. Reports needs_setup when no model is connected."),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target_language": {"type": "string", "description": "e.g. Hindi, Spanish, hi, es"},
+                    "text": {"type": "string", "description": "Optional text to translate instead of the screen"}
+                },
+                "required": ["target_language"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "screen_watch",
+            "description": ("Start or stop live screen presence: translate new on-screen text, read it aloud, or "
+                            "report changes. Uses real OCR polling every few seconds."),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["start", "stop", "status"]},
+                    "mode": {"type": "string", "enum": ["translate", "read", "changes"]},
+                    "language": {"type": "string", "description": "Target language for translate mode"},
+                    "interval": {"type": "number", "description": "Seconds between screen reads, minimum 1.5"}
+                },
+                "required": ["action"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "expense_from_screen",
+            "description": "Log the total from a visible invoice as a real expense after reading it with OCR.",
+            "parameters": {"type": "object", "properties": {}}
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "note_from_screen",
+            "description": "Save the text currently visible on screen as a real Gravity note.",
+            "parameters": {"type": "object", "properties": {
+                "title": {"type": "string"}
+            }}
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "what_changed_on_screen",
+            "description": "Report what new text appeared on screen since Gravity last looked.",
+            "parameters": {"type": "object", "properties": {}}
+        }
+    },
 ]
 
 
@@ -845,6 +917,45 @@ TOOL_NAMES = {schema["function"]["name"] for schema in TOOL_SCHEMAS}
 
 def execute_tool(name: str, args: dict, ctx: ToolContext) -> dict:
     args = args or {}
+    plan = progress.plan(ctx.user_id)
+    total = len(plan.get("steps") or [])
+    step = total and next((item.get("index", 0) for item in plan["steps"]
+                           if item.get("tool") == name and item.get("status") != "done"), 0)
+
+    # Check a real double-booking before asking for confirmation, so the person
+    # is not asked twice ("confirm", then "book anyway") for the same event.
+    if (name == "create_calendar_event" and not args.get("ignore_conflict")
+            and ctx.source not in {"routine", "system", "background"}):
+        clashes = calendar_check.conflicts(
+            ctx.user_id,
+            str(args.get("starts_at") or args.get("start") or ""),
+            str(args.get("ends_at") or args.get("end") or ""),
+        )
+        if clashes:
+            title = str(args.get("title") or "Untitled")
+            db.set_pending_action(ctx.user_id, {
+                "kind": "calendar_override", "args": dict(args), "created_at": time.time(),
+            })
+            blocked = {
+                "ok": False, "status": "calendar_conflict", "conflicts": clashes,
+                "message": calendar_check.message_for(clashes, title),
+                "data": {"title": title, "starts_at": args.get("starts_at", ""),
+                         "ends_at": args.get("ends_at", "")},
+            }
+            progress.publish(ctx.user_id, "tool", name, stage="confirm", tool=name,
+                             status="waiting", step=step, total=total,
+                             detail=blocked["message"], destructive=True)
+            _audit(ctx, name, args, blocked)
+            return blocked
+
+    blocked = guard.evaluate(name, args, ctx)
+    if blocked:
+        progress.publish(ctx.user_id, "tool", name, stage="confirm", tool=name,
+                         status="waiting", step=step, total=total,
+                         detail=blocked.get("message", ""), destructive=True)
+        _audit(ctx, name, args, blocked)
+        return blocked
+    progress.tool_started(ctx.user_id, name, args, step=step, total=total)
     try:
         fn = globals().get(f"_tool_{name}")
         if not fn:
@@ -863,6 +974,13 @@ def execute_tool(name: str, args: dict, ctx: ToolContext) -> dict:
         result = {"ok": False, "message": str(exc)}
     except Exception as exc:  # noqa: BLE001
         result = {"ok": False, "message": f"{type(exc).__name__}: {exc}"}
+    progress.tool_finished(ctx.user_id, name, result, step=step, total=total)
+    if plan.get("steps"):
+        for item in plan["steps"]:
+            if item.get("tool") == name and item.get("status") == "pending":
+                item["status"] = "done" if result.get("ok") else "error"
+                break
+        progress.publish_plan(ctx.user_id, plan["steps"], source=plan.get("source") or "agent")
     _audit(ctx, name, args, result)
     return result
 
@@ -1134,6 +1252,16 @@ def _tool_create_calendar_event(args: dict, ctx: ToolContext) -> dict:
     end = _parse_dt(str(args.get("ends_at") or "")) or (start + timedelta(hours=1))
     location = str(args.get("location") or "")
     notes = str(args.get("notes") or "")
+    # execute_tool() checks for a real conflict before the confirmation gate.
+    # This keeps direct handler calls from silently double-booking too.
+    if not args.get("ignore_conflict"):
+        clashes = calendar_check.conflicts(ctx.user_id, _iso(start), _iso(end))
+        if clashes:
+            return {
+                "ok": False, "status": "calendar_conflict", "conflicts": clashes,
+                "message": calendar_check.message_for(clashes, title),
+                "data": {"title": title, "starts_at": _iso(start), "ends_at": _iso(end)},
+            }
     path = knowledge_store.write_event_ics(
         ctx.user_id, title, _iso(start), _iso(end), location, notes,
     )
@@ -1430,6 +1558,64 @@ def _tool_read_screen(args: dict, ctx: ToolContext) -> dict:
     count = len(data["displays"]) or 1
     suffix = f" across {count} displays" if count > 1 else ""
     return {"ok": True, "message": f"I read the screen{suffix}. It starts with: {preview}", "data": data,
+            "preview_url": "/api/computer/screenshot"}
+
+
+def _tool_invoice_total(args: dict, ctx: ToolContext) -> dict:
+    result = screen_presence.invoice_total(ctx.user_id, str(args.get("text") or ""))
+    return {
+        "ok": bool(result.get("ok")), "status": result.get("status", "error"),
+        "message": result.get("message", ""), "data": result,
+        "screenshot": result.get("screenshot", ""),
+        "preview_url": "/api/computer/screenshot" if result.get("screenshot") else "",
+    }
+
+
+def _tool_translate_screen(args: dict, ctx: ToolContext) -> dict:
+    result = screen_presence.translate_screen(
+        ctx.user_id,
+        str(args.get("target_language") or "hi"),
+        str(args.get("text") or ""),
+        str(args.get("source_language") or "auto"),
+    )
+    return {
+        "ok": bool(result.get("ok")), "status": result.get("status", "error"),
+        "message": result.get("message", ""), "data": result,
+    }
+
+
+def _tool_screen_watch(args: dict, ctx: ToolContext) -> dict:
+    action = str(args.get("action") or "status").strip().lower()
+    if action == "stop":
+        return screen_presence.stop_watch(ctx.user_id)
+    if action == "status":
+        data = screen_presence.watch_status(ctx.user_id)
+        running = data.get("running")
+        return {"ok": True, "message": "Screen watch is running." if running else "No screen watch is running.",
+                "data": data}
+    result = screen_presence.start_watch(
+        ctx.user_id, str(args.get("mode") or "translate"),
+        str(args.get("language") or "hi"), float(args.get("interval") or 5),
+    )
+    return {**result, "data": result.get("session")}
+
+
+def _tool_expense_from_screen(args: dict, ctx: ToolContext) -> dict:
+    return screen_presence.expense_from_screen(ctx.user_id)
+
+
+def _tool_note_from_screen(args: dict, ctx: ToolContext) -> dict:
+    return screen_presence.note_from_screen(ctx.user_id, str(args.get("title") or ""))
+
+
+def _tool_what_changed_on_screen(args: dict, ctx: ToolContext) -> dict:
+    result = screen_presence.what_changed(ctx.user_id)
+    if not result.get("ok"):
+        return {"ok": False, "status": result.get("status", "error"), "message": result.get("message", "")}
+    added = result.get("added_lines") or []
+    message = ("New on screen: " + "; ".join(added[:5]) if added and result.get("changed")
+               else "Nothing changed on screen since I last looked.")
+    return {"ok": True, "message": message, "data": result,
             "preview_url": "/api/computer/screenshot"}
 
 

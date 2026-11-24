@@ -20,9 +20,10 @@ import time
 import uuid
 from typing import Optional
 
-from backend import db
+from backend import db, progress
 
 _seen: dict[int, float] = {}
+_stage: dict[int, dict] = {}
 _queues: dict[int, "queue.Queue[dict]"] = {}
 _inflight: dict[int, dict] = {}
 _waiting: dict[str, dict] = {}
@@ -73,6 +74,29 @@ def connected(user_id: int) -> bool:
     return (time.time() - _seen.get(user_id, 0)) < CONNECTED_WINDOW
 
 
+def set_stage(user_id: int, payload: dict) -> dict:
+    """Record the extension's real action stage and surface it in live progress."""
+    stage = {
+        "stage": str(payload.get("stage") or ""),
+        "command_id": str(payload.get("command_id") or ""),
+        "action": str(payload.get("action") or ""),
+        "result": str(payload.get("result") or "")[:600],
+        "error": str(payload.get("error") or "")[:600],
+        "at": time.strftime("%H:%M:%S"),
+    }
+    with _lock:
+        _stage[int(user_id)] = stage
+    progress.publish(int(user_id), "bridge", stage["stage"] or "Bridge", status="running",
+                     stage=stage["stage"], detail=stage["action"] or stage["result"] or stage["error"],
+                     tool=stage["action"])
+    return stage
+
+
+def stage(user_id: int) -> dict:
+    with _lock:
+        return dict(_stage.get(int(user_id)) or {})
+
+
 def status(user_id: int) -> dict:
     settings = db.get_settings(user_id)
     token = str(settings.get("bridge_token") or "")
@@ -84,6 +108,7 @@ def status(user_id: int) -> dict:
         "last_seen_seconds": round(time.time() - last, 1) if last else None,
         "token_preview": (token[:6] + "…" + token[-4:]) if len(token) > 12 else token,
         "queued": _queue(user_id).qsize(),
+        "stage": stage(user_id),
         "capabilities": [
             "gmail.search", "gmail.inbox", "gmail.read", "gmail.send", "gmail.reply", "gmail.draft",
             "docs.create", "docs.append", "docs.read",

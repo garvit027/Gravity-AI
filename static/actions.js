@@ -35,6 +35,16 @@ function openExternalUrl(url) {
   else window.open(url, '_blank', 'noopener');
 }
 
+async function runScreenRequest(path, body = {}) {
+  try {
+    G.screenResult = await api(path, { method: 'POST', body });
+  } catch (err) {
+    G.screenResult = { ok: false, message: err.message || `Could not call ${path}.` };
+  }
+  if (G.activeTab === 'screen') renderView();
+  return G.screenResult || {};
+}
+
 async function handleAction(action, el) {
   try {
     switch (action) {
@@ -51,6 +61,12 @@ async function handleAction(action, el) {
       case 'talk': {
         if (G.listening) stopListening();
         else await startListening();
+        return;
+      }
+      case 'confirmAction': {
+        const approve = el.dataset.approve === 'true';
+        await sendCommand(approve ? 'Confirm' : 'Cancel', 'ui');
+        await refreshProgress();
         return;
       }
       case 'toggleSpeak': {
@@ -88,6 +104,10 @@ async function handleAction(action, el) {
       case 'toggleContinuous': {
         G.continuous = !G.continuous;
         localStorage.setItem('gravity.continuous', G.continuous ? 'on' : 'off');
+        try {
+          G.settings = await api('/settings', { method: 'PUT', body: { values: { always_listening: G.continuous ? 'on' : 'off' } } });
+        } catch (_) { /* browser-only mode still honours the local toggle */ }
+        if (G.nativeBridge) postNative({ action: 'setHandsFree', enabled: G.continuous });
         if (G.recognition) {
           try { G.recognition.stop(); } catch (_) { /* noop */ }
           G.recognition.continuous = G.continuous;
@@ -106,6 +126,10 @@ async function handleAction(action, el) {
       case 'toggleWakeWord': {
         G.wakeWord = !G.wakeWord;
         localStorage.setItem('gravity.wakeWord', G.wakeWord ? 'on' : 'off');
+        try {
+          G.settings = await api('/settings', { method: 'PUT', body: { values: { wake_word_enabled: G.wakeWord ? 'on' : 'off' } } });
+        } catch (_) { /* browser-only mode still honours the local toggle */ }
+        if (G.nativeBridge) postNative({ action: 'setWakeWord', enabled: G.wakeWord });
         toast(G.wakeWord ? 'Wake word on — say “Hey Gravity”.' : 'Wake word off — every phrase counts.');
         renderView();
         return;
@@ -118,6 +142,61 @@ async function handleAction(action, el) {
       case 'refreshReadiness': {
         await loadReadiness();
         renderView();
+        return;
+      }
+      case 'screenInvoice': {
+        const result = await runScreenRequest('/screen/invoice');
+        toast(result.ok ? (result.message || 'Total read') : (result.message || 'No total found'), result.ok ? 'ok' : 'err');
+        return;
+      }
+      case 'screenTranslate': {
+        const result = await runScreenRequest('/screen/translate', {
+          target_language: ($('#screenLanguage')?.value || 'Hindi').trim(),
+        });
+        toast(result.ok ? 'Screen translated' : (result.message || 'Translation unavailable'), result.ok ? 'ok' : 'err');
+        return;
+      }
+      case 'screenChanged': {
+        const result = await runScreenRequest('/screen/changes');
+        toast(result.ok ? (result.message || 'Screen checked') : (result.message || 'Could not read screen'), result.ok ? 'ok' : 'err');
+        return;
+      }
+      case 'screenNote': {
+        const result = await runScreenRequest('/screen/note');
+        toast(result.ok ? 'Screen saved as a note' : (result.message || 'Could not save'), result.ok ? 'ok' : 'err');
+        return;
+      }
+      case 'screenExpense': {
+        const result = await runScreenRequest('/command', {
+          text: 'log this invoice', source: 'ui',
+        });
+        G.screenResult = { message: result.reply || result.spoken_response || '', actions: result.actions };
+        if (G.activeTab === 'screen') renderView();
+        toast(result.reply ? 'Invoice handled' : 'Could not read the invoice', result.actions?.some((a) => a.ok) ? 'ok' : 'err');
+        return;
+      }
+      case 'screenWatchStart': {
+        const result = await api('/screen/watch', { method: 'POST', body: {
+          action: 'start',
+          mode: $('#screenMode')?.value || 'translate',
+          language: ($('#screenLiveLanguage')?.value || 'hi').trim(),
+          interval: Number($('#screenInterval')?.value || 5),
+        } });
+        toast(result.message || (result.ok ? 'Screen watch started' : 'Could not start'), result.ok ? 'ok' : 'err');
+        await refreshTab('screen');
+        await refreshProgress();
+        return;
+      }
+      case 'screenWatchStop': {
+        const result = await api('/screen/watch', { method: 'POST', body: { action: 'stop' } });
+        toast(result.message || 'Screen watch stopped', result.ok ? 'ok' : 'err');
+        await refreshTab('screen');
+        await refreshProgress();
+        return;
+      }
+      case 'screenWatchRefresh': {
+        await refreshTab('screen');
+        await refreshProgress();
         return;
       }
       case 'deleteMemory': {
@@ -695,6 +774,30 @@ async function handleSubmit(event) {
         toast('Provider saved', 'ok');
         renderView();
         updateChrome();
+        return;
+      }
+      case 'nativeForm': {
+        const values = {
+          menu_bar_mode: fieldValue(form, 'menu_bar_mode') || 'off',
+          start_at_login: fieldValue(form, 'start_at_login') || 'off',
+          always_listening: fieldValue(form, 'always_listening') || 'off',
+          wake_word_enabled: fieldValue(form, 'wake_word_enabled') || 'on',
+          global_hotkey: fieldValue(form, 'global_hotkey') || 'cmd+shift+space',
+          destructive_confirmation: fieldValue(form, 'destructive_confirmation') || 'on',
+        };
+        const result = await api('/settings', { method: 'PUT', body: { values } });
+        G.settings = result;
+        G.provider = result.provider;
+        if (G.nativeBridge) {
+          postNative({ action: 'setWakeWord', enabled: values.wake_word_enabled === 'on' });
+          postNative({ action: 'setHandsFree', enabled: values.always_listening === 'on' });
+        }
+        G.continuous = values.always_listening === 'on';
+        G.wakeWord = values.wake_word_enabled === 'on';
+        localStorage.setItem('gravity.continuous', G.continuous ? 'on' : 'off');
+        localStorage.setItem('gravity.wakeWord', G.wakeWord ? 'on' : 'off');
+        toast('Background settings saved', 'ok');
+        renderView();
         return;
       }
       case 'voiceForm': {

@@ -718,3 +718,72 @@ async function handleExpansionSubmit(form) {
   }
   return false;
 }
+
+/* ----------------------------- Screen presence ----------------------------- */
+
+Views.screen = function screenView() {
+  const x = expansionData();
+  const watch = (x.screen || {}).watch || {};
+  const session = watch.session || {};
+  const result = G.screenResult || {};
+  const connected = !!((G.provider || {}).provider && (G.provider || {}).provider !== 'local');
+  return `
+  <div>
+    <div class="page-head">
+      <div>
+        <p class="eyebrow">Screen AI</p>
+        <h1 class="page-title">Gravity can see what you see</h1>
+        <p class="page-sub">Real screen capture and Apple Vision OCR on every display. Translation and visual reasoning use your connected model and report <code>needs_setup</code> when none is connected.</p>
+      </div>
+      ${statusPill(watch.running, watch.running ? `${H.esc(session.mode || 'watch')} running` : 'Not watching')}
+    </div>
+
+    <div class="view-grid">
+      <section class="card panel">
+        <div class="panel-head"><div><h3 class="panel-title">Look at this screen</h3>
+        <p class="panel-sub">OCR is local. It never invents text that is not visible.</p></div></div>
+        <div class="actions-row" style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn primary small" data-act="screenInvoice">Invoice total</button>
+          <button class="btn ghost small" data-act="screenChanged">What changed?</button>
+          <button class="btn ghost small" data-act="screenNote">Save screen to note</button>
+          <button class="btn ghost small" data-act="screenExpense">Log invoice expense</button>
+        </div>
+        <label class="field" style="margin-top:14px"><span>Translate visible text into</span>
+          <div class="secret-row"><input id="screenLanguage" value="Hindi" placeholder="Hindi, Spanish, hi…">
+          <button class="btn primary small" data-act="screenTranslate">Translate</button></div>
+        </label>
+        <p class="fineprint">${connected
+          ? `${H.esc((G.provider || {}).label || 'Connected model')} is available for translation.`
+          : 'Connect ChatGPT or Gemini in Settings → Accounts & connections to translate or describe images.'}</p>
+      </section>
+
+      <section class="card panel">
+        <div class="panel-head"><div><h3 class="panel-title">Live presence</h3>
+        <p class="panel-sub">Gravity re-reads the screen every few seconds and acts only on genuinely new text.</p></div></div>
+        <div class="form-grid">
+          <label class="field"><span>Mode</span><select id="screenMode">
+            <option value="translate" ${(session.mode || 'translate') === 'translate' ? 'selected' : ''}>Translate new text</option>
+            <option value="read" ${session.mode === 'read' ? 'selected' : ''}>Read new text aloud</option>
+            <option value="changes" ${session.mode === 'changes' ? 'selected' : ''}>Notify on changes</option>
+          </select></label>
+          <label class="field"><span>Target language</span><input id="screenLiveLanguage" value="${H.attr(session.language || 'hi')}"></label>
+          <label class="field"><span>Seconds between reads</span><input id="screenInterval" type="number" min="1.5" step="0.5" value="${H.attr(session.interval || 5)}"></label>
+        </div>
+        <div class="actions-row" style="display:flex;gap:8px;margin-top:4px">
+          <button class="btn primary small" data-act="screenWatchStart">Start watching</button>
+          <button class="btn ghost small" data-act="screenWatchStop">Stop</button>
+          <button class="btn ghost small" data-act="screenWatchRefresh">Refresh status</button>
+        </div>
+        ${watch.running ? `<p class="fineprint" style="margin-top:12px">Running since ${H.esc(session.started_at || 'recently')} · ${Number(session.changes) || 0} change(s) · status ${H.esc(session.status || 'starting')}</p>` : ''}
+      </section>
+    </div>
+
+    <section class="card panel" style="margin-top:16px">
+      <div class="panel-head"><div><h3 class="panel-title">Last result</h3>
+      <p class="panel-sub">The exact message returned by the tool, including setup and error states.</p></div></div>
+      <pre class="screen-output" id="screenOut">${H.esc(result.message || result.text || 'Nothing run yet.')}</pre>
+      ${result.translation ? `<h4 class="panel-title" style="margin-top:14px">Translation</h4><pre class="screen-output">${H.esc(result.translation)}</pre>` : ''}
+      ${result.ocr_text ? `<details style="margin-top:12px"><summary class="fineprint">Text OCR actually read</summary><pre class="screen-output">${H.esc(result.ocr_text)}</pre></details>` : ''}
+    </section>
+  </div>`;
+};

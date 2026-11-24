@@ -4,7 +4,7 @@
 
 There are no demo records, fabricated screenshots, or fake “sent” emails in this project. Every record you see was created by you, every action is logged, and every blocked action reports the exact macOS permission it needs.
 
-For the exact code-level behavior behind every command — the pipeline, all 53 tools, phone pairing, lid-closed mode, status vocabulary and failure lookup — see **[docs/WHAT_HAPPENS_WHEN.md](docs/WHAT_HAPPENS_WHEN.md)**.
+For the exact code-level behavior behind every command — the pipeline, all 59 tools, phone pairing, lid-closed mode, status vocabulary and failure lookup — see **[docs/WHAT_HAPPENS_WHEN.md](docs/WHAT_HAPPENS_WHEN.md)**.
 
 ---
 
@@ -47,6 +47,13 @@ For the exact code-level behavior behind every command — the pipeline, all 53 
 | Vault | ✅ Real | API keys and tokens are sealed at rest with AES-256-GCM via a local key file or `GRAVITY_DB_KEY`; legacy plaintext values still decrypt. |
 | Screen OCR | ✅ Real | Apple Vision reads every visible line of text on every active display, with real global coordinates, so a click on a second monitor lands at real screen points. |
 | Vision | 🔒 Needs account | With a connected ChatGPT account, “describe this screen” sends a screenshot to the vision model for layout, charts and images. Without an account it reports `needs_setup`; plain OCR still works. |
+| Spoken confirmation | ✅ Real | Sending mail/messages, creating events, writing to Sheets/Docs, running routines and write-style integrations stop first and say exactly what will happen. “Confirm” executes once; “cancel” does nothing. Slot-filling flows that already asked still do not ask twice. |
+| Natural-language routines | ✅ Real | “Every 6pm send good morning to mamma” becomes a reviewable routine with a real schedule and real steps. Nothing is saved until you say “create it”; recurring schedules are required so a plain “remind me on Friday” stays a one-off task. |
+| Live progress + visible plan | ✅ Real | The Command page shows tool, bridge and screen-watch steps as they happen via SSE (`/api/progress/stream`), plus the multi-step plan for compound requests. Events are diagnostic only; the audit log stays the source of truth. |
+| Calendar conflict check | ✅ Real | Before an event is created, Gravity checks precise start/end times from Google Calendar or the local event store and refuses a real overlap. “Book anyway” is a separate, explicit override. The browser extension's label-only calendar list is never guessed at. |
+| Screen presence | ✅ Real | “What's the total of this invoice?” reads the actual screen with OCR and extracts the final amount; “translate this book into Hindi” and “translate as I read” use your connected model on newly visible text and report `needs_setup` when none is connected. Live watching also reads new text aloud or notifies on changes. |
+| Background operation | ✅ Real | The native app launches as an `LSUIElement` agent with no Dock icon or visible window, keeps running after the window closes, and exposes a menu-bar item and global hotkey to come back. Optional start-at-login uses `SMAppService` and tells you when macOS approval is needed. |
+| On-device wake word | ✅ Real | Native `SFSpeechRecognizer` uses on-device recognition when macOS supports it and gates hands-free speech on “Hey/OK Gravity” before anything is sent. Without hands-free enabled, the mic is not held open. |
 | Updates | ✅ Honest | Checks a feed you control and links to a download. Gravity never installs silently or claims it can; the build is signed locally and not notarized. |
 
 ### What needs your setup
