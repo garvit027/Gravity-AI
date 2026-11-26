@@ -156,6 +156,13 @@ async function handleAction(action, el) {
         toast(result.ok ? 'Screen translated' : (result.message || 'Translation unavailable'), result.ok ? 'ok' : 'err');
         return;
       }
+      case 'screenDescribe': {
+        const result = await runScreenRequest('/screen/vision', {
+          prompt: ($('#screenVisionPrompt')?.value || '').trim(),
+        });
+        toast(result.ok ? 'Screen described' : (result.message || 'Vision unavailable'), result.ok ? 'ok' : 'err');
+        return;
+      }
       case 'screenChanged': {
         const result = await runScreenRequest('/screen/changes');
         toast(result.ok ? (result.message || 'Screen checked') : (result.message || 'Could not read screen'), result.ok ? 'ok' : 'err');
@@ -181,6 +188,7 @@ async function handleAction(action, el) {
           mode: $('#screenMode')?.value || 'translate',
           language: ($('#screenLiveLanguage')?.value || 'hi').trim(),
           interval: Number($('#screenInterval')?.value || 5),
+          prompt: ($('#screenVisionPrompt')?.value || '').trim(),
         } });
         toast(result.message || (result.ok ? 'Screen watch started' : 'Could not start'), result.ok ? 'ok' : 'err');
         await refreshTab('screen');

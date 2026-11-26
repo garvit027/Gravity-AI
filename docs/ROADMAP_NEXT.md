@@ -22,14 +22,15 @@ Design rules that every item must obey:
 
 | Requested feature | What exists now | Proof |
 |---|---|---|
-| Spoken confirmation | `backend/guard.py` gates send/create/write tools with a five-minute, one-shot SQLite confirmation. "Confirm" runs it once; "cancel" does nothing. Calendar conflicts are checked first so the user is not asked twice. | `tests/test_new_features.py` covers block, confirm, cancel, routine bypass and `execute_tool()` wiring; 109 offline tests pass. |
+| Spoken confirmation | `backend/guard.py` gates send/create/write tools with a five-minute, one-shot SQLite confirmation. "Confirm" runs it once; "cancel" does nothing. Calendar conflicts are checked first so the user is not asked twice. | `tests/test_new_features.py` covers block, confirm, cancel, routine bypass and `execute_tool()` wiring; 116 offline tests pass. |
 | Natural-language routines | "Every 6pm send good morning to mamma" becomes a reviewable `run_integration → whatsapp/send_message` step scheduled for `daily at 6:00 PM`. Nothing is saved until "create it". | Draft, non-recurring rejection and approval/save flow are unit-tested. |
 | Live progress + visible plan | `backend/progress.py` publishes per-user tool, plan, bridge and screen events to `/api/progress` and `/api/progress/stream` (SSE). Compound requests show numbered steps; the Command page renders both. | Smoke test checks `/api/progress` and honest confirmation/screen status; progress isolation and planner tests pass. |
 | Calendar conflict check | `backend/calendar_check.py` compares precise start/end times from Google Calendar or the local event store before anything is written. A clash returns `calendar_conflict`; "book anyway" is an explicit override. | Real overlap, non-overlap and tool wiring are unit-tested. |
 | First-class integrations | Notion `create_task` / `append_page` / `get_page`, GitHub `create_pull` / `list_pulls` / `assign_issue`, and Linear `list_teams` / `update_issue` / `add_comment` use the same honest `needs_setup` contract. | Registered in `TOOL_SCHEMAS` and compile-clean; live API verification still needs real user tokens. |
-| True background operation | The native shell is an `LSUIElement` agent: no Dock icon, hidden window at launch, always-present status item, global hotkey, no terminate-on-window-close, and optional `SMAppService` login item. | Full Swift compile is clean; macOS login approval still needs a person. |
+| True background operation | The native shell is an `LSUIElement` agent: no Dock icon, hidden window at launch, always-present status item, global hotkey, no terminate-on-window-close, and optional `SMAppService` login item. Carbon masks are used for the hotkey and modifier-less specs are refused, so plain Space never starts the mic. | Full Swift compile is clean; macOS login approval still needs a person. |
 | On-device wake word | Native `SFSpeechRecognizer` prefers on-device recognition when macOS supports it, and hands-free speech is gated on "Hey Gravity" / "OK Gravity" before anything is sent. No audio is sent just to detect the wake phrase. | Swift compile and web/native settings polling are clean; a tiny Core ML keyword model is still a separate backlog item. |
-| Screen presence | Six real tools: invoice total, translate visible text, live translate/read/changes watcher, what-changed, log invoice expense, save OCR to note. OCR is local; reasoning/translation uses the connected model and otherwise returns `needs_setup`. | Invoice-candidate and model-missing paths are unit-tested; Screen AI page shows exact tool output. |
+| Screen presence | Real tools for invoice total, translation, OCR change detection, expense/note creation and live watching. Translation uses the selected connected model and retries stale models; `needs_setup` is honest. | Model selection, stale-model retry and watcher paths are unit-tested; Screen AI page shows exact tool output. |
+| Screen-only live vision | Live watch mode `vision` and `POST /api/screen/vision` send the real screenshot plus OCR text to ChatGPT, speak the answer, and report `needs_setup` without a connection. No camera is used. | Screenshot/OCR reuse, spoken answer, bounded watch refresh and UI controls are covered by source and unit tests; live API call still needs a connected ChatGPT account. |
 | Telegram companion two-way | Linked chats route text through the same agent path, with pairing codes and per-user isolation. | Routes and scheduler are compile-clean; live bot verification needs a user token. |
 | Bridge stage passthrough | The extension POSTs real stages to `/api/bridge/progress`; `bridge.set_stage()` mirrors them into `/api/bridge/status` and live progress. | Server boundary is wired and compile-clean; full timeline needs a signed-in Chrome profile to verify live. |
 
@@ -131,8 +132,8 @@ and point `updates.py` at the public feed with a SHA-256 check.
 ## Current readiness
 
 - **59 tools** registered; 13 Workspace/page actions over the bridge.
-- **142 application routes** plus `/openapi.json` and `/static`.
-- **109 offline tests** pass; `python3 tests/smoke_server.py` passes 29/29 HTTP checks.
+- **144 application routes** plus `/openapi.json` and `/static`.
+- **116 offline tests** pass; `python3 tests/smoke_server.py` passes 30/30 HTTP checks.
 - `python3 -m py_compile backend/*.py server.py` and `node --check static/*.js extension/*.js` are clean.
-- Confirmation, routine draft, calendar conflict, progress and screen OCR paths are covered by `tests/test_new_features.py`.
+- Confirmation, routine draft, calendar conflict, progress, selected-model translation, screen-only vision and hotkey source guards are covered by `tests/test_new_features.py`.
 - Bridge uses WebSocket primary (`/api/bridge/ws`) with HTTP long-poll fallback, at-least-once delivery, extension-side dedupe, a 3 s redelivery nudge and a 45 s honest timeout.

@@ -311,11 +311,18 @@ class ScreenWatchBody(BaseModel):
     mode: str = "translate"
     language: str = "hi"
     interval: float = 5
+    source_language: str = "auto"
+    prompt: str = ""
 
 
 class ScreenTranslateBody(BaseModel):
     target_language: str = "hi"
     text: str = ""
+    source_language: str = "auto"
+
+
+class ScreenVisionBody(BaseModel):
+    prompt: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -827,7 +834,8 @@ def screen_watch_control(body: ScreenWatchBody, user: dict = Depends(current_use
         return screen_presence.stop_watch(user["id"])
     if body.action == "status":
         return screen_presence.watch_status(user["id"])
-    return screen_presence.start_watch(user["id"], body.mode, body.language, body.interval)
+    return screen_presence.start_watch(user["id"], body.mode, body.language, body.interval,
+                                       body.source_language, body.prompt)
 
 
 @app.post("/api/screen/invoice")
@@ -837,7 +845,14 @@ def screen_invoice(user: dict = Depends(current_user)):
 
 @app.post("/api/screen/translate")
 def screen_translate(body: ScreenTranslateBody, user: dict = Depends(current_user)):
-    return screen_presence.translate_screen(user["id"], body.target_language, body.text)
+    return screen_presence.translate_screen(user["id"], body.target_language, body.text,
+                                            body.source_language)
+
+
+@app.post("/api/screen/vision")
+def screen_vision(body: ScreenVisionBody, user: dict = Depends(current_user)):
+    """Screen-only live vision: real screenshot + OCR + connected vision model."""
+    return screen_presence.answer_about_screen(user["id"], body.prompt)
 
 
 @app.post("/api/screen/changes")

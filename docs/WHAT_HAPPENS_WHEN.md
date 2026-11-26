@@ -176,7 +176,7 @@ Natural-language routines follow the same draft-then-commit pattern. "Every 6pm 
 
 A compound request can publish an ordered plan with `planner.plan_for()` before the first tool runs. Plan steps are shown as numbered cards and updated by `execute_tool()`. None of this changes the result: a failed tool is still `ok: false`, and the audit log remains the single source of truth for what actually happened.
 
-The native app is authoritative for background preferences. It polls `GET /api/native/config` with its per-launch bridge token and reads `menu_bar_mode`, `start_at_login`, `wake_word_enabled`, `always_listening`, `global_hotkey` and `destructive_confirmation` from the same SQLite settings the web UI edits.
+The native app is authoritative for background preferences. It polls `GET /api/native/config` with its per-launch bridge token and reads `menu_bar_mode`, `start_at_login`, `wake_word_enabled`, `always_listening`, `global_hotkey` and `destructive_confirmation` from the same SQLite settings the web UI edits. The Swift hotkey parser uses Carbon modifier masks (`cmdKey`, `shiftKey`, `optionKey`, `controlKey`) and refuses a spec with no modifier, so the default `cmd+shift+space` cannot degrade into a bare Space press that fires while you type in another app.
 
 ---
 
@@ -311,13 +311,13 @@ These tools capture the real screen with Apple Vision OCR (all displays when ava
 | Tool | What actually happens | Honest failure |
 |---|---|---|
 | `invoice_total` | Finds number candidates and prefers a line labelled total/amount due/balance due. If OCR is ambiguous, it asks the connected model to pick the final payable amount; it never sums numbers itself. | `no_total_found`, `needs_review`, or `model_error`; `needs_setup` when a model is required but none is connected. |
-| `translate_screen` | OCRs the screen and sends only that text to ChatGPT/Gemini for translation into the requested language. | `no_text` if OCR is empty; `needs_setup` without a connected model; the original text is still returned. |
-| `screen_watch` | Starts a daemon thread that re-OCRs every 1.5–N seconds and emits progress events only for genuinely new text. Modes: `translate`, `read` (macOS `say`), `changes` (notification). One watch per user. | `already_running` if the same mode/language is active; capture failures are published as errors, never as new text. |
+| `translate_screen` | OCRs the screen and sends only that text to the connected ChatGPT/Gemini account for translation into the requested language. ChatGPT translation uses the model selected in Settings and retries once against the live catalogue if a saved model is stale. | `no_text` if OCR is empty; `needs_setup` without a connected model; the original text is still returned. |
+| `screen_watch` | Starts a daemon thread that re-OCRs every 1.5–N seconds. Modes: `translate` and `read` act on genuinely new text, `changes` sends a macOS notification, and `vision` uses the real screenshot plus OCR for screen-only live vision. One watch per user. | `already_running` if the same mode/language/prompt is active; capture failures are published as errors, never as new text. |
 | `what_changed_on_screen` | Compares the current OCR hash with the last snapshot and returns only added lines. | Zero changes is an honest empty result. |
 | `expense_from_screen` | Runs `invoice_total`, then calls the normal `log_expense` tool with the extracted amount, currency and a note saying where it came from. | If the amount is not numeric or the total is ambiguous → `needs_review`; no expense row is invented. |
 | `note_from_screen` | Saves the exact OCR text into a real Markdown note through `save_note`. | Capture or note failure is reported; the screenshot is returned when available. |
 
-`describe_screen` remains the vision-model tool for layout, charts and pictures. These screen tools are deterministic about OCR and explicit about which provider, if any, supplied a translation or extracted value.
+`describe_screen` and `POST /api/screen/vision` send the real screenshot plus the exact OCR text to the connected ChatGPT vision model; there is no camera path. Live vision speaks each answer with macOS `say` and publishes it to progress, and reports `needs_setup` when ChatGPT is not connected. These screen tools are deterministic about OCR and explicit about which provider, if any, supplied a translation or extracted value.
 
 ### Automations, approvals and undo
 
@@ -431,7 +431,7 @@ The Mac UI is a single-page app served at `/`. Every tab reads and writes the sa
 | Page | What the controls do |
 |---|---|
 | **Command center** | Text/voice commands, provider chip, connection chip, permission chip, hands-free toggle, wake-word toggle, retry, clear chat, speak/stop. The "What Gravity is doing" panel streams real tool/bridge/screen events via SSE and renders the visible plan plus Confirm/Cancel for outward actions. Sends `POST /api/command` with history. |
-| **Computer** | Real screenshot, mouse move/click/right-click, type, key, scroll, open app, open URL, clipboard read/write, notification, permission status, reset/open permission panes. Each maps to a `/api/computer/*` or `/api/permissions/*` route. |
+| **Computer** | Permission status plus real app launch, URL, clipboard read/write and notification controls. Screenshot and pointer/keyboard controls are not shown here; those actions remain available through commands and their `/api/computer/*` routes. Permission buttons open the correct macOS pane or ask macOS directly. |
 | **Expenses** | List, add, delete, export CSV. |
 | **Tasks** | List, add, toggle complete, delete. Due tasks notify via the scheduler even with the UI closed. |
 | **Tickets** | List, open, change status, delete. |
@@ -444,7 +444,7 @@ The Mac UI is a single-page app served at `/`. Every tab reads and writes the sa
 | **Remote companion** | Telegram bot status, pairing code, unlink, send a test message. |
 | **Phone** | Generate a pairing code, show the LAN URL, list/revoke devices, pause/resume remote control, arm lid-closed mode or keep awake. |
 | **MCP** | Server status, token reveal/rotate, tool/plugin listing, plugin template. |
-| **Screen AI** | Invoice total, "what changed?", save OCR to a note, log an invoice expense, translate visible text, and start/stop live translate/read/changes watching. Every result shows the exact tool message. |
+| **Screen AI** | Invoice total, "describe this screen", "what changed?", save OCR to a note, log an invoice expense, translate visible text, and start/stop live translate/read/changes/vision watching. Vision is screen-only, never camera. Every result shows the exact tool message and returned OCR text. |
 | **Settings** | Provider and model, account connections, voice in/out, background & wake word (launch style, start at login, hands-free, hotkey, outward-action confirmation), email/SMTP, sheet webhook, Google project, update feed, vault status, permissions, profile/password, delete account. |
 | **Activity log** | The last 100 audit rows with source, tool, model and true status. |
 
@@ -463,7 +463,7 @@ These run inside the server process, so they do not depend on a browser tab bein
 | Companion scheduler | 2 s | Long-polls Telegram `getUpdates` for users with a linked bot token, applies only enabled accounts, and routes message text through the same action path. |
 | Lid-closed helper | detached | Holds `pmset -a disablesleep 1` for the bounded window, checks battery every 20 s, reverts below the 20% guard, and deletes its state file when done. |
 | Mobile status polling | 15 s (phone) | Refreshes bridge/power/lid state, the activity feed and approvals, and flushes the outbox. |
-| Screen watch thread | 1.5–N s (per user) | Re-OCRs the real screen, compares hashes, and publishes only genuinely new text for translate/read/changes modes. One active watch per user; stop clears it. |
+| Screen watch thread | 1.5–N s (per user) | Re-OCRs the real screen and compares hashes. Translate/read/changes publish only genuinely new text; vision sends a real screenshot plus OCR to ChatGPT on changes and on a bounded periodic refresh. One active watch per user; stop clears it. |
 | Progress bus | event-driven | `backend/progress.py` keeps the last 40 events and current plan per user, pushes to SSE subscribers, and sends 15 s keep-alives. It never changes a tool result. |
 | Native settings sync | 30 s | The Swift shell polls `/api/native/config` with its per-launch token so web Settings changes to launch style, hotkey, wake word and hands-free take effect without rebuilding. |
 
@@ -549,7 +549,7 @@ These are real behaviors, not roadmap promises.
 16. **Routine steps stop at the first failure.** Later steps in that run are skipped and the run is recorded as `failed`.
 17. **True always-on keyword spotting is not bundled.** The native shell uses on-device `SFSpeechRecognizer` when macOS supports it and gates hands-free speech on "Hey/OK Gravity" before sending anything. A tiny Core ML keyword model would still be needed for sub-watt VAD/keyword spotting; no such model is shipped, and the app does not claim otherwise.
 18. **Start-at-login needs macOS approval.** `SMAppService` can register the helper, but macOS requires a person to approve it in Login Items & Extensions. The settings page reports the real state instead of assuming success.
-19. **Screen presence is polling, not a passive camera.** Live watch re-OCRs the screen on a timer and only sends changed text. Translation and visual reasoning require a connected model; without one the tools return `needs_setup` with the OCR text intact.
+19. **Screen presence is polling, not a passive camera.** Live watch re-OCRs the screen on a timer. Translation and read-aloud act on changed text; screen-only live vision sends an actual screenshot plus that OCR text to ChatGPT and speaks the answer. Translation or visual reasoning requires a connected model; without one the tools return `needs_setup` with the OCR text intact.
 20. **Bridge stage passthrough is wired but not live-verified here.** `POST /api/bridge/progress` and the extension's stage posts are implemented and unit-tested at the server boundary; a signed-in Chrome profile was not used to prove the full timeline in this environment.
 21. **Progress events are in-process.** The bus keeps the last events and current plan in memory, so a server restart clears them. The audit log is the durable record.
 
@@ -588,7 +588,7 @@ These are real behaviors, not roadmap promises.
 | POST | `/api/voice/speak` | Synthesize audio (`say` or ElevenLabs). |
 | POST | `/api/voice/transcribe` | Whisper/Gemini transcription of an upload. |
 
-### Live progress, confirmation and screen presence (10)
+### Live progress, confirmation and screen presence (11)
 
 | Method | Route | Purpose |
 |---|---|---|
@@ -597,8 +597,9 @@ These are real behaviors, not roadmap promises.
 | GET | `/api/confirmation` | Whether a destructive action is waiting. |
 | POST | `/api/confirmation` | Approve or cancel it through the normal agent path. |
 | GET | `/api/screen/watch` | Screen-watch status and public session summary. |
-| POST | `/api/screen/watch` | Start, stop or query a translate/read/changes watcher. |
+| POST | `/api/screen/watch` | Start, stop or query a translate/read/changes/vision watcher. |
 | POST | `/api/screen/invoice` | OCR the real screen and extract the final payable amount. |
+| POST | `/api/screen/vision` | Screen-only live vision: real screenshot + OCR + connected ChatGPT answer. |
 | POST | `/api/screen/translate` | OCR + connected-model translation into a target language. |
 | POST | `/api/screen/changes` | Compare with the last OCR snapshot and return newly added text. |
 | POST | `/api/screen/note` | Save the exact OCR text as a real Markdown note. |

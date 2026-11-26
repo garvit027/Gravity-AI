@@ -744,6 +744,7 @@ Views.screen = function screenView() {
         <p class="panel-sub">OCR is local. It never invents text that is not visible.</p></div></div>
         <div class="actions-row" style="display:flex;gap:8px;flex-wrap:wrap">
           <button class="btn primary small" data-act="screenInvoice">Invoice total</button>
+          <button class="btn ghost small" data-act="screenDescribe">Describe this screen</button>
           <button class="btn ghost small" data-act="screenChanged">What changed?</button>
           <button class="btn ghost small" data-act="screenNote">Save screen to note</button>
           <button class="btn ghost small" data-act="screenExpense">Log invoice expense</button>
@@ -753,21 +754,24 @@ Views.screen = function screenView() {
           <button class="btn primary small" data-act="screenTranslate">Translate</button></div>
         </label>
         <p class="fineprint">${connected
-          ? `${H.esc((G.provider || {}).label || 'Connected model')} is available for translation.`
-          : 'Connect ChatGPT or Gemini in Settings → Accounts & connections to translate or describe images.'}</p>
+          ? `${H.esc((G.provider || {}).label || 'Connected model')} is available for translation. Vision needs a connected ChatGPT account.`
+          : 'Connect ChatGPT or Gemini in Settings → Accounts & connections to translate; ChatGPT is required for screen vision.'}</p>
+        <p class="fineprint">Live vision uses the screen only — no camera. Each answer is grounded in a real screenshot plus the text OCR actually read.</p>
       </section>
 
       <section class="card panel">
         <div class="panel-head"><div><h3 class="panel-title">Live presence</h3>
-        <p class="panel-sub">Gravity re-reads the screen every few seconds and acts only on genuinely new text.</p></div></div>
+        <p class="panel-sub">Gravity re-reads the screen on a timer. Translation and read-aloud act on new text; live vision sends the actual screenshot and OCR to your connected ChatGPT account.</p></div></div>
         <div class="form-grid">
           <label class="field"><span>Mode</span><select id="screenMode">
             <option value="translate" ${(session.mode || 'translate') === 'translate' ? 'selected' : ''}>Translate new text</option>
             <option value="read" ${session.mode === 'read' ? 'selected' : ''}>Read new text aloud</option>
             <option value="changes" ${session.mode === 'changes' ? 'selected' : ''}>Notify on changes</option>
+            <option value="vision" ${session.mode === 'vision' ? 'selected' : ''}>Live vision — describe the screen</option>
           </select></label>
-          <label class="field"><span>Target language</span><input id="screenLiveLanguage" value="${H.attr(session.language || 'hi')}"></label>
+          <label class="field"><span>Target language (translate mode)</span><input id="screenLiveLanguage" value="${H.attr(session.language || 'hi')}"></label>
           <label class="field"><span>Seconds between reads</span><input id="screenInterval" type="number" min="1.5" step="0.5" value="${H.attr(session.interval || 5)}"></label>
+          <label class="field span-2"><span>Vision question (screen only, no camera)</span><input id="screenVisionPrompt" value="${H.attr(session.prompt || 'What am I looking at right now? Describe the current screen in two short sentences and call out anything that changed. Use only what is visible.')}"></label>
         </div>
         <div class="actions-row" style="display:flex;gap:8px;margin-top:4px">
           <button class="btn primary small" data-act="screenWatchStart">Start watching</button>

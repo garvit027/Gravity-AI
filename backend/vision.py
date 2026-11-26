@@ -21,7 +21,7 @@ from typing import Optional
 
 import httpx
 
-from backend import oauth_openai, ocr
+from backend import db, oauth_openai, ocr
 from backend.computer_control import controller
 
 
@@ -136,6 +136,26 @@ def screenshot_path(display: Optional[int] = None) -> str:
     return str(shot.get("path") or "") if shot.get("status") == "success" else ""
 
 
+def _model_for(user_id: int) -> str:
+    """Prefer the model selected in Settings over the account catalogue default."""
+    try:
+        settings = db.get_settings(int(user_id)) or {}
+    except Exception:  # noqa: BLE001
+        settings = {}
+    if str(settings.get("provider") or "").strip() == "chatgpt":
+        saved = str(settings.get("model") or "").strip()
+        if saved:
+            return saved
+    return oauth_openai.default_model(int(user_id))
+
+
+def _model_gone(error: str) -> bool:
+    text = str(error or "").lower()
+    return "model" in text and any(
+        phrase in text for phrase in ("not found", "does not exist", "unknown", "unsupported", "not supported")
+    )
+
+
 def _model_prompt(prompt: str, ocr_text: str) -> str:
     prompt = (prompt or "Describe what is on screen and what I should click next.").strip()
     if not ocr_text:
@@ -184,8 +204,12 @@ def _output_text(output: list) -> list[str]:
     return parts
 
 
-def understand(user_id: int, prompt: str = "", image_path: str = "") -> dict:
-    """Ask the connected ChatGPT vision model about a screenshot."""
+def understand(user_id: int, prompt: str = "", image_path: str = "", ocr_text: str = "") -> dict:
+    """Ask the connected ChatGPT vision model about a real screenshot.
+
+    ``ocr_text`` is optional because callers that already captured the screen
+    can pass the exact text they read, avoiding a second screen grab.
+    """
     token = ""
     try:
         token = oauth_openai.access_token(user_id)
@@ -198,12 +222,13 @@ def understand(user_id: int, prompt: str = "", image_path: str = "") -> dict:
     path = image_path or screenshot_path()
     if not path or not os.path.exists(path):
         return {"ok": False, "status": "screenshot_failed", "message": "I could not capture the screen."}
-    screens = read_all()
-    ocr_text = screens.get("text", "") if screens.get("status") == "success" else ""
+    if not ocr_text:
+        screens = read_all()
+        ocr_text = screens.get("text", "") if screens.get("status") == "success" else ""
     with open(path, "rb") as handle:
         encoded = base64.b64encode(handle.read()).decode("ascii")
     try:
-        model = oauth_openai.default_model(user_id)
+        model = _model_for(user_id)
     except Exception:  # noqa: BLE001
         model = oauth_openai.FALLBACK_MODEL
     body = {
@@ -219,12 +244,17 @@ def understand(user_id: int, prompt: str = "", image_path: str = "") -> dict:
         }],
     }
     text, error = _responses_stream(token, model, body)
+    if error and _model_gone(error):
+        fallback = oauth_openai.default_model(user_id, refresh=True)
+        if fallback and fallback != model:
+            body["model"] = fallback
+            text, error = _responses_stream(token, fallback, body)
     if error:
         return {"ok": False, "status": "model_error", "message": error,
                 "ocr_text": ocr_text, "screenshot": path}
     return {"ok": bool(text), "status": "success" if text else "empty",
             "message": text or "The vision model returned no text.",
-            "answer": text, "ocr_text": ocr_text, "screenshot": path, "model": model}
+            "answer": text, "ocr_text": ocr_text, "screenshot": path, "model": body["model"]}
 
 
 def describe(user_id: int) -> dict:

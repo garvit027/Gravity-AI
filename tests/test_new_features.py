@@ -13,7 +13,7 @@ import unittest
 from unittest import mock
 
 from backend import (calendar_check, conversation, db, guard, integrations, planner,
-                     progress, routines, screen_presence, tools)
+                     progress, routines, screen_presence, tools, vision)
 from backend.tools import ToolContext
 
 
@@ -200,6 +200,90 @@ class ScreenPresenceTests(NewFeatureBase):
             result = screen_presence.translate_screen(self.uid, "hi")
         self.assertEqual(result["status"], "needs_setup")
         self.assertFalse(result["ok"])
+
+    def test_translation_uses_selected_chatgpt_model(self):
+        capture = {"ok": True, "text": "Hello world", "lines": ["Hello world"], "screenshot": ""}
+        with mock.patch.object(db, "get_settings", return_value={
+            "provider": "chatgpt", "model": "gpt-6-luna",
+        }), mock.patch("backend.oauth_openai.access_token", return_value="tok"), \
+                mock.patch("backend.vision._responses_stream", return_value=("नमस्ते दुनिया", "")) as stream, \
+                mock.patch.object(screen_presence, "snapshot", return_value=capture):
+            result = screen_presence.translate_screen(self.uid, "hi")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["model"], "gpt-6-luna")
+        self.assertEqual(stream.call_args.args[1], "gpt-6-luna")
+
+    def test_stale_model_is_retried_against_live_catalogue(self):
+        capture = {"ok": True, "text": "Hello", "lines": ["Hello"], "screenshot": ""}
+        with mock.patch.object(db, "get_settings", return_value={
+            "provider": "chatgpt", "model": "gpt-old",
+        }), mock.patch("backend.oauth_openai.access_token", return_value="tok"), \
+                mock.patch("backend.oauth_openai.default_model", return_value="gpt-6-luna"), \
+                mock.patch("backend.vision._responses_stream",
+                           side_effect=[("", "HTTP 404: model gpt-old not found"), ("Bonjour", "")]) as stream, \
+                mock.patch.object(screen_presence, "snapshot", return_value=capture):
+            result = screen_presence.translate_screen(self.uid, "fr")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["translation"], "Bonjour")
+        self.assertEqual(stream.call_count, 2)
+        self.assertEqual(stream.call_args.args[1], "gpt-6-luna")
+
+    def test_vision_answer_reuses_real_screenshot_and_ocr(self):
+        capture = {"ok": True, "text": "Invoice 42", "screenshot": "/tmp/gravity-shot.png"}
+        with mock.patch.object(vision, "understand", return_value={
+            "ok": True, "status": "success", "answer": "An invoice for 42.",
+            "message": "An invoice for 42.", "ocr_text": "Invoice 42",
+            "screenshot": "/tmp/gravity-shot.png", "model": "gpt-6-luna",
+        }) as understand, mock.patch.object(screen_presence, "_say", return_value=True):
+            result = screen_presence._vision_answer(self.uid, capture, "What is this?")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["spoken"], "An invoice for 42.")
+        self.assertEqual(result["speech_status"], "spoken")
+        understand.assert_called_once_with(self.uid, "What is this?", "/tmp/gravity-shot.png",
+                                           ocr_text="Invoice 42")
+
+    def test_live_vision_step_publishes_grounded_answer(self):
+        session = {"prompt": "What am I looking at?", "history": [], "changes": 0, "status": "starting"}
+        capture = {"text": "Hello", "screenshot": "/tmp/gravity-screen.png"}
+        with mock.patch.object(screen_presence, "_vision_answer", return_value={
+            "ok": True, "status": "success", "answer": "A document.", "spoken": "A document.",
+            "speech_status": "spoken", "message": "A document.", "ocr_text": "Hello",
+            "screenshot": "/tmp/gravity-screen.png", "model": "gpt-6-luna",
+        }), mock.patch.object(progress, "publish") as publish:
+            result = screen_presence._publish_vision_step(self.uid, session, capture)
+        self.assertTrue(result["ok"])
+        self.assertEqual(session["status"], "success")
+        self.assertEqual(session["history"][-1]["spoken"], "A document.")
+        self.assertEqual(publish.call_args.kwargs["detail"], "A document.")
+
+    def test_start_watch_accepts_screen_only_vision_mode(self):
+        with mock.patch("backend.screen_presence.threading.Thread") as thread:
+            result = screen_presence.start_watch(
+                self.uid, "vision", "hi", 1.5, "auto", "What am I looking at?"
+            )
+        try:
+            self.assertEqual(result["session"]["mode"], "vision")
+            self.assertEqual(result["session"]["prompt"], "What am I looking at?")
+            self.assertIn("not a camera", result["message"])
+            thread.assert_called_once()
+        finally:
+            screen_presence.stop_watch(self.uid)
+
+    def test_computer_view_has_no_screenshot_or_mouse_controls(self):
+        path = os.path.join(os.path.dirname(__file__), "..", "static", "views.js")
+        with open(path, encoding="utf-8") as handle:
+            source = handle.read()
+        for needle in ('data-act="screenshot"', 'data-act="moveMouse"',
+                       'data-act="clickMouse"', 'Pointer &amp; keyboard'):
+            self.assertNotIn(needle, source)
+
+    def test_native_hotkey_refuses_modifierless_space(self):
+        path = os.path.join(os.path.dirname(__file__), "..", "native", "GravityAI.swift")
+        with open(path, encoding="utf-8") as handle:
+            source = handle.read()
+        self.assertIn("UInt32(cmdKey)", source)
+        self.assertIn("UInt32(shiftKey)", source)
+        self.assertIn("guard modifiers != 0", source)
 
 
 if __name__ == "__main__":

@@ -374,7 +374,6 @@ Views.command = function commandView() {
 
 Views.computer = function computerView() {
   const p = G.permissions || {};
-  const status = G.computer || {};
   const mic = p.native_app ? p.microphone === true : G.micPermission === true;
   const cards = [
     ['accessibility', 'Accessibility', p.accessibility, 'Required to move the pointer, click and type into other apps.', 'accessibility'],
@@ -406,7 +405,7 @@ Views.computer = function computerView() {
       <div>
         <p class="eyebrow">Computer use</p>
         <h1 class="page-title">Real hands on your Mac</h1>
-        <p class="page-sub">Pointer, clicks, typing, screenshots, apps and notifications. macOS will refuse anything you have not granted — Gravity will tell you exactly what is missing.</p>
+        <p class="page-sub">macOS permissions, apps, clipboard and notifications. macOS will refuse anything you have not granted — Gravity will tell you exactly what is missing.</p>
       </div>
       <button class="btn ghost" data-act="refreshPermissions">Refresh status</button>
     </div>
@@ -416,60 +415,12 @@ Views.computer = function computerView() {
 
     <div class="warn-note">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3 2 21h20L12 3Z"/><path d="M12 9v5M12 18h.01"/></svg>
-      <span>These controls act on your actual screen. Gravity never pretends a blocked action succeeded. Permissions are checked before every action.</span>
+      <span>These controls act on your actual Mac. Gravity never pretends a blocked action succeeded. Permissions are checked before every action.</span>
     </div>
 
     <div class="permission-grid" style="margin-top:18px">${cards.map(permCard).join('')}</div>
 
-    <div class="screen-panel">
-      <div class="screen-preview">
-        ${G.screenshotAt
-          ? `<img id="screenImage" src="/api/computer/screenshot?t=${G.screenshotAt}" alt="Latest desktop screenshot">`
-          : `<div class="placeholder">
-               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
-               <div>No screenshot yet.</div>
-               <div style="margin-top:4px">Grant Screen Recording, then capture.</div>
-             </div>`}
-      </div>
-      <div class="card panel controls-panel">
-        <div class="panel-head"><div><h3 class="panel-title">Screen</h3><p class="panel-sub">${status.screen ? `${status.screen.width || '?'} × ${status.screen.height || '?'} display` : 'Display size unavailable'}</p></div></div>
-        <button class="btn primary wide" data-act="screenshot">Capture screen</button>
-        <div class="control-block" style="margin-top:12px">
-          <h4>Frontmost app</h4>
-          <div class="row-main"><b>${H.esc((status.active_window && (status.active_window.app_name || status.active_window.app)) || 'Unknown')}</b><small>${H.esc((status.active_window && status.active_window.window_title) || 'No window title reported')}</small></div>
-        </div>
-        <div class="control-block" style="margin-top:10px">
-          <h4>Pointer</h4>
-          <div class="row-amount" id="pointerReadout">${status.mouse ? `x ${Math.round(status.mouse.x)} · y ${Math.round(status.mouse.y)}` : 'Position unavailable'}</div>
-        </div>
-      </div>
-    </div>
-
     <div class="view-grid">
-      <section class="card panel">
-        <div class="panel-head"><div><h3 class="panel-title">Pointer &amp; keyboard</h3><p class="panel-sub">Coordinates are in screen points, origin top-left.</p></div></div>
-        <div class="form-grid">
-          <label class="field"><span>X</span><input id="mouseX" type="number" value="${status.mouse ? Math.round(status.mouse.x) : 500}"></label>
-          <label class="field"><span>Y</span><input id="mouseY" type="number" value="${status.mouse ? Math.round(status.mouse.y) : 400}"></label>
-        </div>
-        <div class="actions-row" style="display:flex;gap:7px;flex-wrap:wrap;margin-top:12px">
-          <button class="btn ghost small" data-act="moveMouse">Move pointer</button>
-          <button class="btn ghost small" data-act="clickMouse" data-button="left" data-clicks="1">Left click</button>
-          <button class="btn ghost small" data-act="clickMouse" data-button="right" data-clicks="1">Right click</button>
-          <button class="btn ghost small" data-act="clickMouse" data-button="left" data-clicks="2">Double click</button>
-        </div>
-        <div class="form-grid" style="margin-top:14px">
-          <label class="field span-2"><span>Type this text into the active app</span><textarea id="typeText" rows="3" placeholder="Hello from Gravity"></textarea></label>
-          <label class="field"><span>Key or shortcut</span><input id="keyName" placeholder="return, tab, cmd+space"></label>
-          <div class="field"><span>&nbsp;</span><button class="btn ghost" data-act="pressKey">Press key</button></div>
-        </div>
-        <div class="actions-row" style="display:flex;gap:7px;flex-wrap:wrap;margin-top:12px">
-          <button class="btn primary small" data-act="typeText">Type text</button>
-          <button class="btn ghost small" data-act="scroll" data-amount="-5">Scroll up</button>
-          <button class="btn ghost small" data-act="scroll" data-amount="5">Scroll down</button>
-        </div>
-      </section>
-
       <section class="card panel">
         <div class="panel-head"><div><h3 class="panel-title">Apps &amp; clipboard</h3><p class="panel-sub">Real macOS actions through AppleScript and pbcopy.</p></div></div>
         <label class="field"><span>Open application</span><div class="secret-row"><input id="openAppName" placeholder="Notes"><button class="btn ghost small" data-act="openApp">Open</button></div></label>

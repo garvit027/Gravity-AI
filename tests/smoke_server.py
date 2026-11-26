@@ -155,6 +155,13 @@ def main() -> int:
         status, watch = alice.call("GET", "/api/screen/watch")
         check("screen watch status is honest", status == 200 and watch.get("running") is False, watch)
 
+        status, screen_vision = alice.call("POST", "/api/screen/vision", {"prompt": "What is on screen?"})
+        check("screen vision reports an honest setup/capture state",
+              status == 200 and screen_vision.get("ok") is False
+              and screen_vision.get("status") in {
+                  "needs_setup", "permission_required", "screen_error", "screenshot_failed"
+              }, screen_vision)
+
         status, settings = alice.call("GET", "/api/settings")
         check("settings payload", status == 200 and settings["values"]["provider"] == "local")
         check("effective provider is reported", settings.get("effective_provider") == "local", settings.get("effective_provider"))

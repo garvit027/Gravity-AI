@@ -865,15 +865,17 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "screen_watch",
-            "description": ("Start or stop live screen presence: translate new on-screen text, read it aloud, or "
-                            "report changes. Uses real OCR polling every few seconds."),
+            "description": ("Start or stop live screen presence: translate new on-screen text, read it aloud, "
+                            "report changes, or run screen-only live vision from a real screenshot. "
+                            "Uses real OCR polling every few seconds."),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["start", "stop", "status"]},
-                    "mode": {"type": "string", "enum": ["translate", "read", "changes"]},
+                    "mode": {"type": "string", "enum": ["translate", "read", "changes", "vision"]},
                     "language": {"type": "string", "description": "Target language for translate mode"},
-                    "interval": {"type": "number", "description": "Seconds between screen reads, minimum 1.5"}
+                    "interval": {"type": "number", "description": "Seconds between screen reads, minimum 1.5"},
+                    "prompt": {"type": "string", "description": "Question for screen-only live vision mode"}
                 },
                 "required": ["action"]
             }
@@ -1596,6 +1598,7 @@ def _tool_screen_watch(args: dict, ctx: ToolContext) -> dict:
     result = screen_presence.start_watch(
         ctx.user_id, str(args.get("mode") or "translate"),
         str(args.get("language") or "hi"), float(args.get("interval") or 5),
+        str(args.get("source_language") or "auto"), str(args.get("prompt") or ""),
     )
     return {**result, "data": result.get("session")}
 

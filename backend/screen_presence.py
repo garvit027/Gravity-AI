@@ -14,8 +14,9 @@ Features here:
 * ``answer_about_screen`` — vision model answer grounded in the screenshot.
 * ``expense_from_screen`` / ``note_from_screen`` — turn visible text into real
   ledger/note rows via the normal tool layer.
-* ``start_watch`` / ``stop_watch`` — live translation, read-aloud or change
-  detection emitted as progress events and macOS notifications.
+* ``start_watch`` / ``stop_watch`` — live translation, read-aloud, change
+  detection or screen-only live vision emitted as progress events and macOS
+  notifications.
 """
 
 from __future__ import annotations
@@ -53,6 +54,26 @@ LANGUAGE_NAMES = {
 def _language(value: str) -> str:
     key = (value or "en").strip().lower().split("-")[0].split("_")[0]
     return LANGUAGE_NAMES.get(key, value or "English")
+
+
+def _chatgpt_model(user_id: int) -> str:
+    """Use the model the person selected, not just the account default."""
+    try:
+        settings = db.get_settings(int(user_id)) or {}
+    except Exception:  # noqa: BLE001 - fall back to the account catalogue
+        settings = {}
+    if str(settings.get("provider") or "").strip() == "chatgpt":
+        saved = str(settings.get("model") or "").strip()
+        if saved:
+            return saved
+    return oauth_openai.default_model(int(user_id))
+
+
+def _model_gone(error: str) -> bool:
+    text = str(error or "").lower()
+    return "model" in text and any(
+        phrase in text for phrase in ("not found", "does not exist", "unknown", "unsupported", "not supported")
+    )
 
 
 def snapshot(user_id: int, language: str = "en-US", display: Optional[int] = None) -> dict:
@@ -157,16 +178,24 @@ def _ask_model(user_id: int, prompt: str, system: str = "") -> dict:
     if token:
         try:
             from backend import vision as _vision
+            model = _chatgpt_model(user_id)
             body = {
-                "model": oauth_openai.default_model(user_id), "store": False, "stream": True,
+                "model": model, "store": False, "stream": True,
                 "instructions": instructions,
                 "input": [{"role": "user", "content": [{"type": "input_text", "text": prompt}]}],
             }
-            text, error = _vision._responses_stream(token, body["model"], body)
+            text, error = _vision._responses_stream(token, model, body)
+            if error and _model_gone(error):
+                # A saved model can go stale. Retry once against the live
+                # catalogue instead of leaving translation broken.
+                fallback = oauth_openai.default_model(user_id, refresh=True)
+                if fallback and fallback != model:
+                    body["model"] = fallback
+                    text, error = _vision._responses_stream(token, fallback, body)
             if error:
                 return {"ok": False, "status": "model_error", "message": error}
             if text:
-                return {"ok": True, "answer": text, "provider": "chatgpt"}
+                return {"ok": True, "answer": text, "provider": "chatgpt", "model": body["model"]}
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "status": "model_error", "message": f"{type(exc).__name__}: {exc}"}
     try:
@@ -237,25 +266,36 @@ def translate_screen(user_id: int, target_language: str = "hi", text: str = "",
     if not original.strip():
         return {"ok": False, "status": "no_text", "message": "I could not read any text on the screen."}
     target = _language(target_language)
+    source = str(source_language or "auto").strip() or "auto"
+    source_note = "Detect the source language yourself." if source == "auto" else f"The source language is {source}."
     asked = _ask_model(
         user_id,
-        f"Translate the following on-screen text into {target}. Keep line breaks and formatting. "
-        "Return only the translation, with no commentary.\n\n" + original[:9000],
+        f"Translate the following on-screen text into {target}. {source_note} "
+        "Keep line breaks and formatting. Return only the translation, with no commentary.\n\n" + original[:9000],
         "You are a careful live translator. Preserve meaning and do not invent text.",
     )
     if not asked.get("ok"):
-        return {**asked, "original": original[:12000], "screenshot": capture.get("screenshot", "")}
+        return {**asked, "original": original[:12000], "screenshot": capture.get("screenshot", ""),
+                "target_language": target, "source_language": source}
     return {"ok": True, "status": "success", "translation": asked["answer"],
-            "original": original[:12000], "target_language": target,
+            "original": original[:12000], "target_language": target, "source_language": source,
             "message": f"Translated the screen into {target}: {asked['answer'][:400]}",
-            "screenshot": capture.get("screenshot", ""), "provider": asked.get("provider")}
+            "screenshot": capture.get("screenshot", ""), "provider": asked.get("provider"),
+            "model": asked.get("model", "")}
 
 
 def answer_about_screen(user_id: int, question: str, image_path: str = "") -> dict:
-    result = vision.understand(user_id, question, image_path)
+    """Ask the connected vision model about the real screen (never a camera)."""
+    capture = {"ok": True, "screenshot": image_path, "text": ""} if image_path else snapshot(user_id)
+    if not capture.get("ok"):
+        return capture
+    result = vision.understand(user_id, question, image_path or capture.get("screenshot", ""),
+                               ocr_text=capture.get("text", ""))
     return {"ok": bool(result.get("ok")), "status": result.get("status", "error"),
             "message": result.get("message", ""), "answer": result.get("answer", ""),
-            "ocr_text": result.get("ocr_text", ""), "screenshot": result.get("screenshot", "")}
+            "ocr_text": result.get("ocr_text", "") or capture.get("text", ""),
+            "screenshot": result.get("screenshot", "") or capture.get("screenshot", ""),
+            "model": result.get("model", "")}
 
 
 def expense_from_screen(user_id: int) -> dict:
@@ -296,8 +336,14 @@ def note_from_screen(user_id: int, title: str = "") -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Live screen watch: translation, read-aloud and change detection
+# Live screen watch: translation, read-aloud, changes and screen-only vision
 # ---------------------------------------------------------------------------
+
+DEFAULT_VISION_PROMPT = (
+    "What am I looking at right now? Describe the current screen in two short sentences "
+    "and call out anything that changed. Use only what is visible."
+)
+
 
 def _say(text: str) -> bool:
     try:
@@ -307,12 +353,53 @@ def _say(text: str) -> bool:
         return False
 
 
+def _vision_answer(user_id: int, capture: dict, prompt: str = "") -> dict:
+    """Run one real screenshot + OCR + connected vision model step."""
+    question = (prompt or DEFAULT_VISION_PROMPT).strip()
+    result = vision.understand(user_id, question, capture.get("screenshot", ""),
+                               ocr_text=capture.get("text", ""))
+    answer = result.get("answer") or result.get("message") or ""
+    spoken = ""
+    speech_status = "not_spoken"
+    if result.get("ok") and answer:
+        said = _say(answer)
+        spoken = answer if said else ""
+        speech_status = "spoken" if said else "speech_failed"
+    return {
+        "ok": bool(result.get("ok")), "status": result.get("status", "error"),
+        "answer": answer, "spoken": spoken, "speech_status": speech_status,
+        "message": result.get("message", ""), "ocr_text": result.get("ocr_text", ""),
+        "screenshot": result.get("screenshot", ""), "model": result.get("model", ""),
+    }
+
+
+def _publish_vision_step(user_id: int, session: dict, capture: dict) -> dict:
+    result = _vision_answer(user_id, capture, session.get("prompt") or DEFAULT_VISION_PROMPT)
+    spoken = result.get("answer") or result.get("message") or ""
+    session["last_vision_at"] = time.time()
+    session["changes"] = int(session.get("changes") or 0) + 1
+    session["status"] = "success" if result.get("ok") else result.get("status", "error")
+    session["history"] = (session.get("history") or []) + [{
+        "ts": time.strftime("%H:%M:%S"), "text": (capture.get("text") or "screen image")[:4000],
+        "spoken": spoken, "status": session["status"], "speech": result.get("speech_status", ""),
+    }]
+    session["history"][:] = session["history"][-30:]
+    progress.publish(user_id, "screen", "Screen live vision", status=session["status"],
+                     detail=spoken[:500])
+    return result
+
+
 def _watch_loop(user_id: int, session: dict) -> None:
+    mode = session.get("mode") or "translate"
     baseline = snapshot(user_id)
     session["last_text"] = baseline.get("text", "") if baseline.get("ok") else ""
     session["last_hash"] = baseline.get("hash", "") if baseline.get("ok") else ""
     if not baseline.get("ok"):
         session["status"] = baseline.get("status", "screen_error")
+        progress.publish(user_id, "screen", "Screen watch", status="error",
+                         detail=baseline.get("message", "Screen capture failed"))
+    elif mode == "vision":
+        _publish_vision_step(user_id, session, baseline)
     interval = float(session.get("interval") or 5)
     while session.get("active"):
         time.sleep(max(1.5, interval))
@@ -321,19 +408,30 @@ def _watch_loop(user_id: int, session: dict) -> None:
         try:
             current = snapshot(user_id)
             if not current.get("ok"):
+                session["status"] = current.get("status", "screen_error")
                 progress.publish(user_id, "screen", "Screen watch", status="error",
                                  detail=current.get("message", "Screen capture failed"))
                 continue
-            if current["hash"] == session.get("last_hash"):
+            unchanged = current["hash"] == session.get("last_hash")
+            if mode == "vision":
+                # A screen that looks the same still gets a periodic vision
+                # check, but not on every OCR poll. This keeps the model calls
+                # bounded while behaving like a live "what am I seeing?" feed.
+                refresh_after = max(10.0, interval * 4)
+                if unchanged and time.time() - float(session.get("last_vision_at") or 0) < refresh_after:
+                    continue
+            elif unchanged:
                 continue
             old = set((session.get("last_text") or "").splitlines())
             new_lines = [line for line in current["lines"] if line not in old][:40]
             session["last_text"], session["last_hash"] = current["text"], current["hash"]
-            session["changes"] += 1
+            if mode == "vision":
+                _publish_vision_step(user_id, session, current)
+                continue
             if not new_lines:
                 continue
+            session["changes"] = int(session.get("changes") or 0) + 1
             chunk = "\n".join(new_lines)[:4000]
-            mode = session.get("mode") or "translate"
             if mode == "translate":
                 result = translate_screen(user_id, session.get("language") or "hi", text=chunk,
                                           source_language=session.get("source_language") or "auto")
@@ -351,7 +449,7 @@ def _watch_loop(user_id: int, session: dict) -> None:
                 "ts": time.strftime("%H:%M:%S"), "text": chunk, "spoken": spoken,
                 "status": session["status"],
             }]
-            del session["history"][-30:]
+            session["history"][:] = session["history"][-30:]
             progress.publish(user_id, "screen", f"Screen {mode}", status=session["status"],
                              detail=spoken[:500])
         except Exception as exc:  # noqa: BLE001 - a watcher must never kill the server
@@ -360,20 +458,24 @@ def _watch_loop(user_id: int, session: dict) -> None:
 
 
 def start_watch(user_id: int, mode: str = "translate", language: str = "hi",
-                interval: float = 5, source_language: str = "auto") -> dict:
-    mode = mode if mode in {"translate", "read", "changes"} else "translate"
+                interval: float = 5, source_language: str = "auto", prompt: str = "") -> dict:
+    mode = mode if mode in {"translate", "read", "changes", "vision"} else "translate"
+    prompt = (prompt or DEFAULT_VISION_PROMPT).strip()
     with _LOCK:
         existing = _WATCHES.get(int(user_id))
         if existing and existing.get("active"):
-            if existing.get("mode") == mode and existing.get("language") == language:
+            same = (existing.get("mode") == mode and existing.get("language") == language
+                    and (mode != "vision" or existing.get("prompt") == prompt))
+            if same:
                 return {"ok": True, "status": "already_running", "session": _public(existing),
                         "message": f"Screen {mode} is already running."}
             existing["active"] = False
         session = {
             "active": True, "mode": mode, "language": language,
-            "source_language": source_language, "interval": max(1.5, float(interval or 5)),
+            "source_language": source_language, "prompt": prompt,
+            "interval": max(1.5, float(interval or 5)),
             "started_at": time.strftime("%H:%M:%S"), "changes": 0, "history": [],
-            "status": "starting", "last_hash": "", "last_text": "",
+            "status": "starting", "last_hash": "", "last_text": "", "last_vision_at": 0.0,
         }
         _WATCHES[int(user_id)] = session
         thread = threading.Thread(target=_watch_loop, args=(int(user_id), session),
@@ -384,6 +486,8 @@ def start_watch(user_id: int, mode: str = "translate", language: str = "hi",
             "message": (f"Watching the screen for changes and translating new text into {_language(language)}. "
                         if mode == "translate" else
                         "Watching the screen and reading new text aloud." if mode == "read" else
+                        "Live vision is watching this Mac's screen, not a camera, and will describe what it sees."
+                        if mode == "vision" else
                         "Watching the screen for changes.")}
 
 

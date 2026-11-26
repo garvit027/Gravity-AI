@@ -33,7 +33,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     private var settingsSyncTimer: Timer?
     private var loginApprovalNotified = false
     private let defaultHotkey: UInt32 = 49   // VK_SPACE
-    private let cmdShiftMask: UInt32 = 0x02000000 | 0x01000000 // cmd | shift
 
     private let speechRecognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
@@ -973,10 +972,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
     private func registerGlobalHotkey(_ spec: String) {
         if registeredHotkey == spec { return }
+        let (modifiers, keyCode) = parseHotkey(spec)
+        // A global hotkey without a modifier would hijack ordinary typing in
+        // every app. That is how a plain Space press could start recognition.
+        guard modifiers != 0 else {
+            print("[gravity] Refusing to register modifier-less hotkey '\(spec)'; use cmd+shift+space.")
+            return
+        }
         if let hotKeyRef { UnregisterEventHotKey(hotKeyRef) }
         if let hotKeyEventHandler { RemoveEventHandler(hotKeyEventHandler) }
-        registeredHotkey = spec
-        let (modifiers, keyCode) = parseHotkey(spec)
         var hotKeyID = EventHotKeyID()
         hotKeyID.signature = OSType(0x47726176) // 'Grav'
         hotKeyID.id = UInt32(1)
@@ -985,9 +989,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
                                          GetEventDispatcherTarget(), 0, &ref)
         guard status == noErr, let hotKeyRef = ref else {
             print("[gravity] Could not register global hotkey (status \(status))")
+            registeredHotkey = ""
             return
         }
         self.hotKeyRef = hotKeyRef
+        registeredHotkey = spec
 
         var eventType = EventTypeSpec(eventClass: OSType(kEventClassKeyboard),
                                       eventKind: UInt32(kEventHotKeyPressed))
@@ -1018,10 +1024,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         let parts = spec.lowercased().split(separator: "+").map { $0.trimmingCharacters(in: .whitespaces) }
         for part in parts {
             switch part {
-            case "cmd", "command": modifiers |= 0x00000008 // cmdKey
-            case "shift":          modifiers |= 0x00000001 // shiftKey
-            case "ctrl", "control":modifiers |= 0x00000002 // controlKey
-            case "alt", "option":  modifiers |= 0x00000004 // optionKey
+            // Carbon's RegisterEventHotKey expects these masks, not NSEvent flags.
+            case "cmd", "command": modifiers |= UInt32(cmdKey)
+            case "shift":          modifiers |= UInt32(shiftKey)
+            case "ctrl", "control":modifiers |= UInt32(controlKey)
+            case "alt", "option":  modifiers |= UInt32(optionKey)
             case "space":          keyCode = 49
             case "return", "enter":keyCode = 36
             case "tab":            keyCode = 48

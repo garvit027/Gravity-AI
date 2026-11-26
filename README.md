@@ -52,7 +52,8 @@ For the exact code-level behavior behind every command — the pipeline, all 59 
 | Live progress + visible plan | ✅ Real | The Command page shows tool, bridge and screen-watch steps as they happen via SSE (`/api/progress/stream`), plus the multi-step plan for compound requests. Events are diagnostic only; the audit log stays the source of truth. |
 | Calendar conflict check | ✅ Real | Before an event is created, Gravity checks precise start/end times from Google Calendar or the local event store and refuses a real overlap. “Book anyway” is a separate, explicit override. The browser extension's label-only calendar list is never guessed at. |
 | Screen presence | ✅ Real | “What's the total of this invoice?” reads the actual screen with OCR and extracts the final amount; “translate this book into Hindi” and “translate as I read” use your connected model on newly visible text and report `needs_setup` when none is connected. Live watching also reads new text aloud or notifies on changes. |
-| Background operation | ✅ Real | The native app launches as an `LSUIElement` agent with no Dock icon or visible window, keeps running after the window closes, and exposes a menu-bar item and global hotkey to come back. Optional start-at-login uses `SMAppService` and tells you when macOS approval is needed. |
+| Screen-only live vision | 🔒 Needs ChatGPT | Like a live viewfinder, but it watches your **screen**, not a camera. It sends a real screenshot plus the OCR text it actually read to your connected ChatGPT account, speaks the answer, and publishes it to live progress. No connection means `needs_setup`, never a made-up description. |
+| Background operation | ✅ Real | The native app launches as an `LSUIElement` agent with no Dock icon or visible window, keeps running after the window closes, and exposes a menu-bar item and global hotkey to come back. The hotkey must include a modifier (`cmd+shift+space` by default), so ordinary Space presses in other apps never start the microphone. Optional start-at-login uses `SMAppService` and tells you when macOS approval is needed. |
 | On-device wake word | ✅ Real | Native `SFSpeechRecognizer` uses on-device recognition when macOS supports it and gates hands-free speech on “Hey/OK Gravity” before anything is sent. Without hands-free enabled, the mic is not held open. |
 | Updates | ✅ Honest | Checks a feed you control and links to a download. Gravity never installs silently or claims it can; the build is signed locally and not notarized. |
 
@@ -397,7 +398,7 @@ What these tests deliberately do **not** claim: they cannot complete a real Goog
 2. **Onboarding:** choose the local engine, Ollama, or an account provider. Account sign-in happens under **Settings → Accounts & connections** after setup; there is no API-key field.
 3. **Say the benchmark:** “Spent 250 rupees on lunch and remind me to submit the form on Friday.” Show the two action cards, hear the spoken reply, open **Expenses** and **Tasks**.
 4. **Show media control:** “Play Arijit Singh songs on YouTube.” Gravity resolves the top match, opens the watch page with autoplay, and says what it is playing.
-5. **Show real desktop control:** “Open Notes and type: Gravity was here.” or use **Computer use** to move the pointer, capture a screenshot, copy to clipboard, send a notification.
+5. **Show real desktop control:** “Open Notes and type: Gravity was here.”, ask Gravity to capture a screenshot or click a visible label, or use **Computer use** to copy to clipboard and send a notification.
 6. **Show real mail honesty:** say “send an email.” Answer “who to?” with an address, then give the message, then say “send it.” Gravity opens the real Gmail tab already signed in to Chrome, sends it, and only says it was sent after Gmail confirms. Then ask “open it” instead and it leaves the draft for you to press Send.
 7. **Show Docs and Sheets:** say “create a Google doc called demo notes” and “create a Google sheet called demo budget.” Both open the real web app in your signed-in browser and paste the content.
 8. **Show desktop agency:** “what’s on my screen?” returns real OCR text; “click Send” clicks the visible label. Then “remember that I prefer morning meetings,” reload the page, and ask “what do you remember?” to prove durable memory.
@@ -421,6 +422,7 @@ What these tests deliberately do **not** claim: they cannot complete a real Goog
 | YouTube opens but stays paused | Click the player once; some browsers block sound autoplay until you interact with the page. |
 | Pointer does not move | Accessibility is not granted to Gravity AI (or Terminal for web). |
 | Screenshot fails | Screen Recording is not granted, or the screen is locked. |
+| Pressing Space in another app starts listening | Use a modifier hotkey such as `cmd+shift+space`. Gravity refuses modifier-less global hotkeys, so a plain Space press can never open the mic. |
 | “Speech recognition unavailable” | Grant Speech Recognition + Microphone; check Siri & Dictation is enabled. |
 | Voice input unavailable on web | Use Safari/Chrome, or connect Google for Gemini transcription. An existing OpenAI/Gemini key also works. |
 | Provider test fails | Sign in under Settings → Accounts & connections, check the Google Cloud project ID and model, or make sure Ollama is running locally. |
