@@ -34,9 +34,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     private var loginApprovalNotified = false
     private let defaultHotkey: UInt32 = 49   // VK_SPACE
 
+    private static let speechUnavailableMessage =
+        "Speech recognition is unavailable on this Mac. Turn on Siri & Dictation in System Settings → Apple Intelligence & Siri (or Keyboard → Dictation), then try again."
+
     private let speechRecognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
+    private var networkSpeechRetry = false
     private let audioEngine = AVAudioEngine()
     private var isStopping = false
     private let synthesizer = NSSpeechSynthesizer()
@@ -538,7 +542,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         }
     }
 
-    private func startRecognition() {
+    private func startRecognition(allowNetworkRetry: Bool = true) {
         if audioEngine.isRunning { stopRecognition() }
         isStopping = false
 
@@ -566,7 +570,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             return
         }
         guard let recognizer = speechRecognizer, recognizer.isAvailable else {
-            sendError("The macOS speech recognizer is not available right now.")
+            sendError(Self.speechUnavailableMessage)
             return
         }
 
@@ -576,11 +580,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         recognitionRequest = SFSpeechAudioBufferRecognitionRequest()
         guard let request = recognitionRequest else { return }
         request.shouldReportPartialResults = true
-        // Wake-word gating must work with no network. When this Mac supports
-        // on-device recognition we require it; when it does not, we still run
-        // the native wake gate but never claim the audio stayed local.
+        // Wake-word gating must work with no network, so hands-free listening
+        // always requires on-device recognition. An explicit hotkey session
+        // gets one network retry if the local assets fail.
+        let onDevice = recognizer.supportsOnDeviceRecognition && (wakeWordListening || !networkSpeechRetry)
         if #available(macOS 11.0, *) {
-            request.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition
+            request.requiresOnDeviceRecognition = onDevice
         }
         request.contextualStrings = ["Gravity", "Hey Gravity", "OK Gravity", "confirm", "cancel",
                                      "send it", "book anyway", "create it", "stop listening"]
@@ -647,9 +652,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
                         self.stopRecognition(silent: true)
                         self.restartAlwaysListening()
                     } else {
+                        let detail = error.localizedDescription
+                        let unavailable = detail.localizedCaseInsensitiveContains("siri")
+                            || detail.localizedCaseInsensitiveContains("not available")
+                            || detail.localizedCaseInsensitiveContains("unavailable")
+                        if unavailable && allowNetworkRetry && onDevice {
+                            // A recognizer can report itself available while its
+                            // on-device language assets are missing. Retry once
+                            // and say plainly that this attempt uses the network.
+                            self.networkSpeechRetry = true
+                            self.stopRecognition(silent: true)
+                            self.sendError("On-device speech is unavailable. Retrying with network speech recognition.")
+                            self.startRecognition(allowNetworkRetry: false)
+                            return
+                        }
+                        self.networkSpeechRetry = false
                         self.sendTranscript(lastText, final: lastText.isEmpty ? false : true)
                         if lastText.isEmpty {
-                            self.sendError("I did not catch that. \(error.localizedDescription)")
+                            self.sendError(unavailable ? Self.speechUnavailableMessage : "I did not catch that. \(detail)")
                         }
                         self.stopRecognition(silent: true)
                     }
@@ -965,6 +985,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
     @objc private func startMenuBarListening() {
         showMenuBarWindow()
+        networkSpeechRetry = false
         startRecognition()
     }
 
@@ -1013,6 +1034,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         if menuBarMode { showMenuBarWindow() }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        networkSpeechRetry = false
         startRecognition()
     }
 

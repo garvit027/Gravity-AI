@@ -285,6 +285,15 @@ class ScreenPresenceTests(NewFeatureBase):
         self.assertIn("UInt32(shiftKey)", source)
         self.assertIn("guard modifiers != 0", source)
 
+    def test_native_speech_unavailable_is_actionable(self):
+        path = os.path.join(os.path.dirname(__file__), "..", "native", "GravityAI.swift")
+        with open(path, encoding="utf-8") as handle:
+            source = handle.read()
+        self.assertIn("Turn on Siri & Dictation", source)
+        self.assertIn("allowNetworkRetry", source)
+        self.assertIn("requiresOnDeviceRecognition = onDevice", source)
+        self.assertIn("networkSpeechRetry = false", source)
+
 
 if __name__ == "__main__":
     unittest.main()

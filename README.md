@@ -422,8 +422,8 @@ What these tests deliberately do **not** claim: they cannot complete a real Goog
 | YouTube opens but stays paused | Click the player once; some browsers block sound autoplay until you interact with the page. |
 | Pointer does not move | Accessibility is not granted to Gravity AI (or Terminal for web). |
 | Screenshot fails | Screen Recording is not granted, or the screen is locked. |
-| Pressing Space in another app starts listening | Use a modifier hotkey such as `cmd+shift+space`. Gravity refuses modifier-less global hotkeys, so a plain Space press can never open the mic. |
-| “Speech recognition unavailable” | Grant Speech Recognition + Microphone; check Siri & Dictation is enabled. |
+| Pressing Space in another app starts listening | Quit Gravity and reopen the rebuilt **Gravity AI.app**. Builds before Nov 26 registered Space without modifiers; current builds refuse modifier-less global hotkeys and use `cmd+shift+space`. |
+| “Speech recognition unavailable” / “Siri is not available right now” | Grant Speech Recognition + Microphone, then turn on Siri & Dictation in System Settings → Apple Intelligence & Siri (or Keyboard → Dictation). Gravity retries once with network speech when local assets fail, and says so. |
 | Voice input unavailable on web | Use Safari/Chrome, or connect Google for Gemini transcription. An existing OpenAI/Gemini key also works. |
 | Provider test fails | Sign in under Settings → Accounts & connections, check the Google Cloud project ID and model, or make sure Ollama is running locally. |
 | Old API key provider still saved | Expected. Gravity ignores legacy keys for reasoning: connect an account, pick Ollama, or stay on the labelled local engine. |
