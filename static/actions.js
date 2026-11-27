@@ -833,7 +833,7 @@ async function handleSubmit(event) {
       case 'voiceInputForm': {
         const values = {
           voice_input_mode: fieldValue(form, 'voice_input_mode') || 'apple',
-          transcription_provider: fieldValue(form, 'transcription_provider') || 'openai',
+          transcription_provider: fieldValue(form, 'transcription_provider') || 'auto',
           transcription_model: fieldValue(form, 'transcription_model') || '',
           global_hotkey: fieldValue(form, 'global_hotkey') || 'cmd+shift+space',
         };

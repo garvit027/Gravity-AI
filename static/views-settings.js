@@ -349,7 +349,8 @@ Views.settings = function settingsView() {
               <option value="apple" ${s.voice_input_mode !== 'key' ? 'selected' : ''}>Apple Dictation / Siri</option>
             </select></label>
             <label class="field"><span>Key provider</span><select name="transcription_provider">
-              <option value="openai" ${s.transcription_provider !== 'gemini' && s.transcription_provider !== 'gemini_oauth' ? 'selected' : ''}>OpenAI / Whisper key</option>
+              <option value="auto" ${!s.transcription_provider || s.transcription_provider === 'auto' ? 'selected' : ''}>Auto — use any key I saved</option>
+              <option value="openai" ${s.transcription_provider === 'openai' ? 'selected' : ''}>OpenAI / Whisper key</option>
               <option value="gemini" ${s.transcription_provider === 'gemini' ? 'selected' : ''}>Gemini API key</option>
               <option value="gemini_oauth" ${s.transcription_provider === 'gemini_oauth' ? 'selected' : ''}>Gemini account (Google sign-in)</option>
             </select></label>

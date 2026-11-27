@@ -1264,7 +1264,7 @@ def native_config(request: Request):
         "always_listening": settings.get("always_listening", "off"),
         "global_hotkey": settings.get("global_hotkey", "cmd+shift+space"),
         "voice_input_mode": settings.get("voice_input_mode", "apple"),
-        "transcription_provider": settings.get("transcription_provider", "openai"),
+        "transcription_provider": settings.get("transcription_provider", "auto"),
         "transcription_model": settings.get("transcription_model", ""),
         "destructive_confirmation": settings.get("destructive_confirmation", "on"),
     }

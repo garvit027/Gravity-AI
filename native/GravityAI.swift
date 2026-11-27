@@ -48,7 +48,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     // Server-backed listening: record locally, then use the user's own key.
     // This path never touches SFSpeechRecognizer and does not need Siri.
     private var voiceInputMode = "apple"
-    private var transcriptionProvider = "openai"
+    private var transcriptionProvider = "auto"
     private var transcriptionModel = ""
     private let keyAudioEngine = AVAudioEngine()
     private var keyAudioFile: AVAudioFile?

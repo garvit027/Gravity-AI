@@ -516,7 +516,7 @@ DEFAULT_SETTINGS = {
     # Voice in: apple = Siri/Dictation, key = record locally and use the
     # user's transcription key through the local engine.
     "voice_input_mode": "apple",
-    "transcription_provider": "openai",
+    "transcription_provider": "auto",
     "transcription_model": "",
     "email_from": "",
     "smtp_host": "",
