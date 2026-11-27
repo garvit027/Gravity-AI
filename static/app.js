@@ -812,6 +812,13 @@ function wireChrome() {
       renderView();
     },
     onSpeakEnd() { setSpeaking(false); },
+    onVoiceStatus(active, message) {
+      G.listening = !!active;
+      const status = $('#voiceStatus');
+      if (status) status.innerHTML = `${H.esc(message || (active ? 'Listening…' : 'Ready'))} <span>· ${active ? 'tap to stop' : ''}</span>`;
+      if (message && !active) toast(message, 'ok');
+      renderView();
+    },
     onVoiceSetup(ok, message) {
       toast(message || (ok ? 'Voice input is enabled.' : 'Voice input could not be enabled.'), ok ? 'ok' : 'err');
       loadPermissions().then(renderView).catch(() => renderView());

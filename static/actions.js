@@ -340,6 +340,19 @@ async function handleAction(action, el) {
         }
         return;
       }
+      case 'applyHotkey': {
+        const input = document.querySelector('#voiceInputForm [name="global_hotkey"]');
+        const spec = input ? input.value.trim() : '';
+        try {
+          const result = await api('/settings', { method: 'PUT', body: { values: { global_hotkey: spec } } });
+          G.settings = result;
+          if (G.nativeBridge) postNative({ action: 'setHotkey', spec: result.values.global_hotkey });
+          toast(`Shortcut applied: ${result.values.global_hotkey}`, 'ok');
+        } catch (err) {
+          toast(`Shortcut not applied: ${err.message}`, 'err');
+        }
+        return;
+      }
       case 'enableDictation': {
         if (!G.nativeBridge) {
           toast('Install the Mac app to enable voice input with one click.', 'err');
@@ -800,7 +813,6 @@ async function handleSubmit(event) {
           start_at_login: fieldValue(form, 'start_at_login') || 'off',
           always_listening: fieldValue(form, 'always_listening') || 'off',
           wake_word_enabled: fieldValue(form, 'wake_word_enabled') || 'on',
-          global_hotkey: fieldValue(form, 'global_hotkey') || 'cmd+shift+space',
           destructive_confirmation: fieldValue(form, 'destructive_confirmation') || 'on',
         };
         const result = await api('/settings', { method: 'PUT', body: { values } });
@@ -815,6 +827,31 @@ async function handleSubmit(event) {
         localStorage.setItem('gravity.continuous', G.continuous ? 'on' : 'off');
         localStorage.setItem('gravity.wakeWord', G.wakeWord ? 'on' : 'off');
         toast('Background settings saved', 'ok');
+        renderView();
+        return;
+      }
+      case 'voiceInputForm': {
+        const values = {
+          voice_input_mode: fieldValue(form, 'voice_input_mode') || 'apple',
+          transcription_provider: fieldValue(form, 'transcription_provider') || 'openai',
+          transcription_model: fieldValue(form, 'transcription_model') || '',
+          global_hotkey: fieldValue(form, 'global_hotkey') || 'cmd+shift+space',
+        };
+        const secrets = {};
+        const openaiKey = fieldValue(form, 'openai_api_key');
+        const geminiKey = fieldValue(form, 'gemini_api_key');
+        if (openaiKey) secrets.openai_api_key = openaiKey;
+        if (geminiKey) secrets.gemini_api_key = geminiKey;
+        const result = await api('/settings', { method: 'PUT', body: { values, secrets } });
+        G.settings = result;
+        G.provider = result.provider;
+        if (G.nativeBridge) postNative({ action: 'setHotkey', spec: values.global_hotkey });
+        const hasKey = result.secrets && (result.secrets.openai_api_key || result.secrets.gemini_api_key);
+        toast(values.voice_input_mode === 'key'
+          ? (hasKey
+            ? `Using your key for voice input. Press ${values.global_hotkey} or tap the mic.`
+            : 'Voice input saved. Add an OpenAI or Gemini key above before using your own key.')
+          : 'Voice input will use Apple Dictation.', values.voice_input_mode !== 'key' || hasKey ? 'ok' : 'err');
         renderView();
         return;
       }

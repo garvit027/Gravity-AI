@@ -338,6 +338,39 @@ Views.settings = function settingsView() {
 
     <section class="card settings-section">
       <div class="settings-head">
+        <div class="settings-icon">◉</div>
+        <div><h3>Voice in</h3><p>Choose how your shortcut turns speech into a command. “My key” does not use Siri at all.</p></div>
+      </div>
+      <div class="settings-body">
+        <form id="voiceInputForm">
+          <div class="form-grid">
+            <label class="field span-2"><span>Listening engine</span><select name="voice_input_mode">
+              <option value="key" ${s.voice_input_mode === 'key' ? 'selected' : ''}>My transcription key — recommended when Siri is unavailable</option>
+              <option value="apple" ${s.voice_input_mode !== 'key' ? 'selected' : ''}>Apple Dictation / Siri</option>
+            </select></label>
+            <label class="field"><span>Key provider</span><select name="transcription_provider">
+              <option value="openai" ${s.transcription_provider !== 'gemini' && s.transcription_provider !== 'gemini_oauth' ? 'selected' : ''}>OpenAI / Whisper key</option>
+              <option value="gemini" ${s.transcription_provider === 'gemini' ? 'selected' : ''}>Gemini API key</option>
+              <option value="gemini_oauth" ${s.transcription_provider === 'gemini_oauth' ? 'selected' : ''}>Gemini account (Google sign-in)</option>
+            </select></label>
+            <label class="field"><span>Transcription model <small class="muted">(optional)</small></span><input name="transcription_model" value="${H.attr(s.transcription_model || '')}" placeholder="whisper-1 or gemini-2.0-flash"></label>
+            <label class="field"><span>OpenAI key ${secretState(secrets.openai_api_key)}</span><input name="openai_api_key" type="password" autocomplete="off" placeholder="${secrets.openai_api_key ? '•••••••• (saved)' : 'sk-…'}"></label>
+            <label class="field"><span>Gemini key ${secretState(secrets.gemini_api_key)}</span><input name="gemini_api_key" type="password" autocomplete="off" placeholder="${secrets.gemini_api_key ? '•••••••• (saved)' : 'AIza…'}"></label>
+            <label class="field span-2"><span>Listening shortcut</span><input name="global_hotkey" value="${H.attr(s.global_hotkey || 'cmd+shift+space')}" placeholder="cmd+option+space"></label>
+          </div>
+          <p class="fineprint" style="margin:2px 0 14px">With “My key”, the Mac records a short clip locally, sends it to your own key, and pastes the real transcript into the command box. The shortcut must include <b>cmd</b>, <b>ctrl</b>, <b>alt</b> or <b>shift</b> plus one key — examples: <span class="mono">cmd+option+space</span>, <span class="mono">ctrl+shift+k</span>, <span class="mono">cmd+shift+f12</span>. Plain Space is refused so typing is never hijacked.</p>
+          <div class="settings-foot">
+            <div class="actions-row" style="display:flex;gap:8px">
+              <button class="btn primary" type="submit">Save voice input</button>
+              <button class="btn ghost" type="button" data-act="applyHotkey">Apply shortcut now</button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <section class="card settings-section">
+      <div class="settings-head">
         <div class="settings-icon">◍</div>
         <div><h3>Voice out</h3><p>Choose the built-in Mac voice or server-side speech synthesis.</p></div>
       </div>
@@ -391,13 +424,12 @@ Views.settings = function settingsView() {
               <option value="on" ${s.wake_word_enabled !== 'off' ? 'selected' : ''}>Hey Gravity / OK Gravity</option>
               <option value="off" ${s.wake_word_enabled === 'off' ? 'selected' : ''}>Off — every phrase counts</option>
             </select></label>
-            <label class="field span-2"><span>Global hotkey</span><input name="global_hotkey" value="${H.attr(s.global_hotkey || 'cmd+shift+space')}" placeholder="cmd+shift+space"></label>
             <label class="field span-2"><span>Outward action confirmation</span><select name="destructive_confirmation">
               <option value="on" ${s.destructive_confirmation !== 'off' ? 'selected' : ''}>On — ask before sending or creating</option>
               <option value="off" ${s.destructive_confirmation === 'off' ? 'selected' : ''}>Off — act immediately</option>
             </select></label>
           </div>
-          <p class="fineprint" style="margin:2px 0 14px">macOS needs your approval once for start at login (System Settings → General → Login Items &amp; Extensions). Speech uses on-device recognition when this Mac supports it; Gravity never claims it is local when it is not.</p>
+          <p class="fineprint" style="margin:2px 0 14px">macOS needs your approval once for start at login (System Settings → General → Login Items &amp; Extensions). Your listening shortcut and engine live under <b>Voice in</b> above.</p>
           <div class="settings-foot"><button class="btn primary" type="submit">Save background settings</button></div>
         </form>
       </div>

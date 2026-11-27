@@ -35,7 +35,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     private let defaultHotkey: UInt32 = 49   // VK_SPACE
 
     private static let speechUnavailableMessage =
-        "Speech recognition is unavailable because Siri & Dictation is off. Click “Enable voice input” in Settings → macOS permissions once, then press ⌘⇧Space again."
+        "Speech recognition is unavailable because Siri & Dictation is off. Click “Enable voice input” in Settings → macOS permissions, or switch Settings → Voice in → Listening engine to “My transcription key” to bypass Siri entirely."
 
     private let speechRecognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
@@ -44,6 +44,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     private let audioEngine = AVAudioEngine()
     private var isStopping = false
     private let synthesizer = NSSpeechSynthesizer()
+
+    // Server-backed listening: record locally, then use the user's own key.
+    // This path never touches SFSpeechRecognizer and does not need Siri.
+    private var voiceInputMode = "apple"
+    private var transcriptionProvider = "openai"
+    private var transcriptionModel = ""
+    private let keyAudioEngine = AVAudioEngine()
+    private var keyAudioFile: AVAudioFile?
+    private var keyRecordingURL: URL?
+    private var keyRecordingTimer: Timer?
+    private var keySpeechDetected = false
+    private var keyLastVoiceAt = Date.distantPast
+    private var keyRecordingStartedAt = Date()
+    private var wakeModeNoticeShown = false
 
     private var dataDirectory: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -348,17 +362,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             guard let data,
                   let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
             DispatchQueue.main.async {
+                let mode = object["voice_input_mode"] as? String ?? "apple"
+                if mode != self.voiceInputMode {
+                    if mode == "key" {
+                        self.stopRecognition()
+                    } else if self.keyAudioEngine.isRunning {
+                        self.stopKeyRecording()
+                    }
+                    self.voiceInputMode = mode
+                }
+                self.transcriptionProvider = object["transcription_provider"] as? String ?? "openai"
+                self.transcriptionModel = object["transcription_model"] as? String ?? ""
+
                 let wakeEnabled = object["wake_word_enabled"] as? String ?? "on"
                 let always = object["always_listening"] as? String ?? "off"
                 let shouldListen = wakeEnabled != "off" && (always == "on" || always == "true")
-                if shouldListen != self.wakeWordListening {
-                    self.wakeWordListening = shouldListen
-                    if shouldListen {
-                        self.startRecognition()
-                    } else {
-                        self.stopRecognition()
-                    }
-                }
+                self.setWakeListening(shouldListen)
                 if let hotkey = object["global_hotkey"] as? String, !hotkey.isEmpty {
                     self.registerGlobalHotkey(hotkey)
                 }
@@ -446,16 +465,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
         switch action {
         case "startListening":
-            startRecognition()
+            startListening()
         case "stopListening":
-            stopRecognition()
+            stopListening()
         case "setWakeWord":
-            wakeWordListening = body["enabled"] as? Bool ?? true
-            if wakeWordListening { startRecognition() } else { stopRecognition() }
+            setWakeListening(body["enabled"] as? Bool ?? true)
         case "setHandsFree":
-            let enabled = body["enabled"] as? Bool ?? false
-            wakeWordListening = enabled
-            if enabled { startRecognition() } else { stopRecognition() }
+            setWakeListening(body["enabled"] as? Bool ?? false)
+        case "setHotkey":
+            if let spec = body["spec"] as? String, !spec.isEmpty {
+                registerGlobalHotkey(spec)
+                UserDefaults.standard.set(spec, forKey: "gravity.global_hotkey")
+            }
         case "speak":
             let text = body["text"] as? String ?? ""
             speakNative(text, voice: body["voice"] as? String ?? "", wordsPerMinute: body["rate"] as? Int ?? 180)
@@ -512,7 +533,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         callJS("window.GravityNative && window.GravityNative.onError(\(jsString(text)))")
     }
 
+    private func sendVoiceStatus(_ active: Bool, _ message: String) {
+        callJS("window.GravityNative && window.GravityNative.onVoiceStatus(\(active ? "true" : "false"), \(jsString(message)))")
+    }
+
     // MARK: - Speech in
+
+    /// The hotkey, orb and menu item all land here. “My transcription key”
+    /// records locally and uploads the clip; Apple mode keeps the Siri path.
+    private func startListening() {
+        if voiceInputMode == "key" {
+            startKeyRecording()
+        } else {
+            startRecognition()
+        }
+    }
+
+    private func stopListening() {
+        if keyAudioEngine.isRunning {
+            stopKeyRecording()
+        } else {
+            stopRecognition()
+        }
+    }
+
+    private func setWakeListening(_ enabled: Bool) {
+        if enabled && voiceInputMode == "key" {
+            wakeWordListening = false
+            if !wakeModeNoticeShown {
+                wakeModeNoticeShown = true
+                sendVoiceStatus(false,
+                    "Hands-free uses Apple speech. Switch Listening engine back to Apple Dictation to use it, or leave it off and tap to talk with your key.")
+            }
+            return
+        }
+        wakeWordListening = enabled
+        if enabled { startRecognition() } else { stopRecognition() }
+    }
 
     private func requestVoicePermissions() {
         AVCaptureDevice.requestAccess(for: .audio) { _ in self.publishPermissions(force: true) }
@@ -617,6 +674,173 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             guard let self, self.wakeWordListening else { return }
             self.startRecognition()
         }
+    }
+
+    // MARK: - Server-backed listening (no Siri)
+
+    private func startKeyRecording() {
+        if keyAudioEngine.isRunning {
+            stopKeyRecording()
+            return
+        }
+        let mic = AVCaptureDevice.authorizationStatus(for: .audio)
+        if mic == .notDetermined {
+            AVCaptureDevice.requestAccess(for: .audio) { granted in
+                DispatchQueue.main.async {
+                    if granted { self.startKeyRecording() }
+                    else { self.sendVoiceStatus(false, "Microphone access is off. Allow Gravity AI in System Settings → Privacy & Security → Microphone.") }
+                }
+            }
+            return
+        }
+        guard mic == .authorized else {
+            sendVoiceStatus(false, "Microphone access is off. Allow Gravity AI in System Settings → Privacy & Security → Microphone.")
+            return
+        }
+
+        do {
+            try FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
+        } catch {
+            sendVoiceStatus(false, "Could not create the recording folder: \(error.localizedDescription)")
+            return
+        }
+        let url = dataDirectory.appendingPathComponent("voice-input.wav")
+        try? FileManager.default.removeItem(at: url)
+
+        let input = keyAudioEngine.inputNode
+        let hardware = input.outputFormat(forBus: 0)
+        guard hardware.sampleRate > 0, hardware.channelCount > 0 else {
+            sendVoiceStatus(false, "No microphone input was found on this Mac.")
+            return
+        }
+        let settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: hardware.sampleRate,
+            AVNumberOfChannelsKey: hardware.channelCount,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false,
+        ]
+        guard let file = try? AVAudioFile(forWriting: url, settings: settings,
+                                          commonFormat: .pcmFormatFloat32, interleaved: false),
+              let tapFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32,
+                                            sampleRate: hardware.sampleRate,
+                                            channels: hardware.channelCount,
+                                            interleaved: false) else {
+            sendVoiceStatus(false, "Could not prepare the voice recorder.")
+            return
+        }
+
+        keyAudioFile = file
+        keyRecordingURL = url
+        keySpeechDetected = false
+        keyLastVoiceAt = Date()
+        keyRecordingStartedAt = Date()
+
+        input.removeTap(onBus: 0)
+        input.installTap(onBus: 0, bufferSize: 1024, format: tapFormat) { buffer, _ in
+            try? file.write(from: buffer)
+            guard let channel = buffer.floatChannelData, buffer.frameLength > 0 else { return }
+            let frames = Int(buffer.frameLength)
+            var total: Float = 0
+            for index in 0..<frames { total += abs(channel[0][index]) }
+            let level = total / Float(frames)
+            if level > 0.02 {
+                DispatchQueue.main.async {
+                    self.keySpeechDetected = true
+                    self.keyLastVoiceAt = Date()
+                }
+            }
+        }
+        keyAudioEngine.prepare()
+        do {
+            try keyAudioEngine.start()
+        } catch {
+            input.removeTap(onBus: 0)
+            keyAudioFile = nil
+            sendVoiceStatus(false, "Could not start the microphone: \(error.localizedDescription)")
+            return
+        }
+
+        keyRecordingTimer?.invalidate()
+        keyRecordingTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            let now = Date()
+            if self.keySpeechDetected && now.timeIntervalSince(self.keyLastVoiceAt) > 1.0 {
+                self.stopKeyRecording()
+            } else if now.timeIntervalSince(self.keyRecordingStartedAt) > 15 {
+                self.stopKeyRecording()
+            }
+        }
+        if let keyRecordingTimer {
+            RunLoop.main.add(keyRecordingTimer, forMode: .common)
+        }
+        sendVoiceStatus(true, "Listening with your key… tap again or pause to send.")
+    }
+
+    private func stopKeyRecording() {
+        keyRecordingTimer?.invalidate()
+        keyRecordingTimer = nil
+        if keyAudioEngine.isRunning {
+            keyAudioEngine.stop()
+            keyAudioEngine.inputNode.removeTap(onBus: 0)
+        }
+        keyAudioFile = nil
+        let url = keyRecordingURL
+        keyRecordingURL = nil
+        sendVoiceStatus(false, "Transcribing with your key…")
+
+        guard let url, let data = try? Data(contentsOf: url), data.count > 1000 else {
+            sendError("I did not hear anything. Tap the mic and speak a short command.")
+            return
+        }
+        uploadKeyAudio(data)
+    }
+
+    private func uploadKeyAudio(_ audio: Data) {
+        guard let url = URL(string: "http://127.0.0.1:\(port)/api/native/transcribe") else { return }
+        let boundary = "Boundary-\(UUID().uuidString)"
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 150
+        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        request.setValue(bridgeToken, forHTTPHeaderField: "X-Gravity-Bridge")
+        var body = Data()
+        body.append(Data("--\(boundary)\r\n".utf8))
+        body.append(Data("Content-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\n".utf8))
+        body.append(Data("Content-Type: audio/wav\r\n\r\n".utf8))
+        body.append(audio)
+        body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+        request.httpBody = body
+
+        URLSession.shared.dataTask(with: request) { data, response, error in
+            DispatchQueue.main.async {
+                if let error {
+                    self.sendError("Transcription failed: \(error.localizedDescription)")
+                    return
+                }
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                var detail = "Transcription failed."
+                if let data,
+                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    if let text = json["text"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        self.sendTranscript(text, final: true)
+                        return
+                    }
+                    if let message = json["detail"] as? String { detail = message }
+                    else if let object = json["detail"] as? [String: Any],
+                            let message = object["message"] as? String { detail = message }
+                }
+                if status == 503 {
+                    self.sendError("Sign in to Gravity AI once in the app, then use voice input.")
+                } else if status == 400 || status == 422 {
+                    self.sendError("\(detail) Check Settings → Voice in.")
+                } else {
+                    self.sendError("\(detail) (\(status))")
+                }
+            }
+        }.resume()
     }
 
     private func startRecognition(allowNetworkRetry: Bool = true) {
@@ -1062,6 +1286,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         let menu = NSMenu()
         menu.addItem(withTitle: "Show Gravity AI", action: #selector(showMenuBarWindow), keyEquivalent: "")
         menu.addItem(withTitle: "Start Listening", action: #selector(startMenuBarListening), keyEquivalent: "")
+        menu.addItem(withTitle: "Stop Listening", action: #selector(stopMenuBarListening), keyEquivalent: "")
         menu.addItem(withTitle: "Enable Voice Input…", action: #selector(enableVoiceInputMenu), keyEquivalent: "")
         menu.addItem(.separator())
         menu.addItem(withTitle: "Grant macOS Permissions…", action: #selector(grantPermissionsMenu), keyEquivalent: "p")
@@ -1082,16 +1307,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     @objc private func startMenuBarListening() {
         showMenuBarWindow()
         networkSpeechRetry = false
-        startRecognition()
+        startListening()
+    }
+
+    @objc private func stopMenuBarListening() {
+        stopListening()
     }
 
     // MARK: - Global hotkey
 
     private func registerGlobalHotkey(_ spec: String) {
         if registeredHotkey == spec { return }
-        let (modifiers, keyCode) = parseHotkey(spec)
+        let parsed = parseHotkey(spec)
+        let modifiers = parsed.modifiers
+        let keyCode = parsed.keyCode
         // A global hotkey without a modifier would hijack ordinary typing in
         // every app. That is how a plain Space press could start recognition.
+        guard parsed.valid else {
+            print("[gravity] Ignoring invalid hotkey '\(spec)'; use something like cmd+option+space.")
+            return
+        }
         guard modifiers != 0 else {
             print("[gravity] Refusing to register modifier-less hotkey '\(spec)'; use cmd+shift+space.")
             return
@@ -1131,14 +1366,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         networkSpeechRetry = false
-        startRecognition()
+        if voiceInputMode == "key" && keyAudioEngine.isRunning {
+            stopKeyRecording()
+        } else {
+            startListening()
+        }
     }
 
-    /// Parses a short spec like "cmd+shift+space" into Carbon modifier bits and
-    /// a virtual key code. Only the modifiers Gravity needs are supported.
-    private func parseHotkey(_ spec: String) -> (modifiers: UInt32, keyCode: UInt32) {
+    /// Parses specs like "cmd+shift+space" or "cmd+option+k" into Carbon
+    /// modifier bits and a virtual key code. Unknown specs are rejected instead
+    /// of silently becoming Space.
+    private func parseHotkey(_ spec: String) -> (modifiers: UInt32, keyCode: UInt32, valid: Bool) {
         var modifiers: UInt32 = 0
-        var keyCode: UInt32 = defaultHotkey
+        var keyCode: UInt32 = 0
+        var foundKey = false
         let parts = spec.lowercased().split(separator: "+").map { $0.trimmingCharacters(in: .whitespaces) }
         for part in parts {
             switch part {
@@ -1147,15 +1388,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             case "shift":          modifiers |= UInt32(shiftKey)
             case "ctrl", "control":modifiers |= UInt32(controlKey)
             case "alt", "option":  modifiers |= UInt32(optionKey)
-            case "space":          keyCode = 49
-            case "return", "enter":keyCode = 36
-            case "tab":            keyCode = 48
-            case "escape", "esc":  keyCode = 53
-            default: break
+            default:
+                if let code = Self.virtualKeyCodes[part] {
+                    keyCode = code
+                    foundKey = true
+                } else {
+                    return (0, 0, false)
+                }
             }
         }
-        return (modifiers, keyCode)
+        return (modifiers, keyCode, foundKey)
     }
+
+    private static let virtualKeyCodes: [String: UInt32] = [
+        "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
+        "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17,
+        "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "7": 26, "8": 28, "9": 25, "0": 29,
+        "o": 31, "u": 32, "i": 34, "p": 35, "l": 37, "j": 38, "k": 40,
+        "n": 45, "m": 46,
+        "return": 36, "enter": 36, "tab": 48, "space": 49, "delete": 51,
+        "escape": 53, "esc": 53,
+        "left": 123, "right": 124, "down": 125, "up": 126,
+        "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97,
+        "f7": 98, "f8": 100, "f9": 101, "f10": 109, "f11": 103, "f12": 111,
+    ]
 
     private func presentError(_ title: String, detail: String) {
         DispatchQueue.main.async {

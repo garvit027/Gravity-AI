@@ -451,6 +451,64 @@ def delete_account(body: AccountDeleteBody, user: dict = Depends(current_user)):
 
 VALUE_KEYS = set(db.DEFAULT_SETTINGS.keys())
 
+# Carbon virtual key codes accepted in Settings → Voice in. A shortcut must have
+# at least one modifier and exactly one key, so it can never hijack plain typing.
+_HOTKEY_MODIFIERS = {"cmd", "command", "shift", "ctrl", "control", "alt", "option"}
+_HOTKEY_KEYS = {
+    "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
+    "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17,
+    "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "7": 26, "8": 28, "9": 25, "0": 29,
+    "o": 31, "u": 32, "i": 34, "p": 35, "l": 37, "j": 38, "k": 40,
+    "n": 45, "m": 46,
+    "return": 36, "enter": 36, "tab": 48, "space": 49, "delete": 51, "escape": 53, "esc": 53,
+    "left": 123, "right": 124, "down": 125, "up": 126,
+    "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97,
+    "f7": 98, "f8": 100, "f9": 101, "f10": 109, "f11": 103, "f12": 111,
+}
+
+
+def _normalize_hotkey(raw: str) -> str:
+    parts = [part.strip().lower() for part in str(raw or "").split("+") if part.strip()]
+    aliases = {"command": "cmd", "control": "ctrl", "option": "alt"}
+    mods = [aliases.get(part, part) for part in parts if part in _HOTKEY_MODIFIERS]
+    keys = [part for part in parts if part in _HOTKEY_KEYS]
+    if len(parts) != len(mods) + 1 or len(keys) != 1 or not mods or len(set(mods)) != len(mods):
+        return ""
+    return "+".join(mods + keys)
+
+
+def _transcription_config(user_id: int) -> dict:
+    """Pick the user's chosen speech-to-text key, never a built-in fake key."""
+    settings = db.get_settings(user_id)
+    provider = str(settings.get("transcription_provider") or "").strip().lower()
+    model = str(settings.get("transcription_model") or "").strip()
+    openai_key = get_key(user_id, "openai_api_key")
+    gemini_key = get_key(user_id, "gemini_api_key")
+    account = llm.provider_config(user_id)
+
+    if provider in {"", "auto"}:
+        if openai_key:
+            provider = "openai"
+        elif account.get("provider") == "gemini_oauth" and account.get("api_key"):
+            provider = "gemini_oauth"
+        elif gemini_key:
+            provider = "gemini"
+
+    if provider in {"openai", "openai_compatible", "whisper"}:
+        if openai_key:
+            return {"provider": "openai", "key": openai_key, "project": "",
+                    "model": model or "whisper-1", "ready": True}
+    elif provider == "gemini":
+        if gemini_key:
+            return {"provider": "gemini", "key": gemini_key, "project": "",
+                    "model": model or "gemini-2.0-flash", "ready": True}
+    elif provider == "gemini_oauth":
+        if account.get("provider") == "gemini_oauth" and account.get("api_key"):
+            return {"provider": "gemini_oauth", "key": account["api_key"],
+                    "project": account.get("project", ""),
+                    "model": model or "gemini-2.0-flash", "ready": True}
+    return {"provider": provider, "key": "", "project": "", "model": model, "ready": False}
+
 
 def _connection_payload(user: dict) -> dict:
     settings = db.get_settings(user["id"])
@@ -514,6 +572,14 @@ def update_settings(body: SettingsBody, user: dict = Depends(current_user)):
             values["smtp_port"] = str(max(1, min(65535, int(values["smtp_port"]))))
         except ValueError:
             values["smtp_port"] = "587"
+    if "global_hotkey" in values:
+        normalized = _normalize_hotkey(values["global_hotkey"])
+        if not normalized:
+            raise HTTPException(
+                status_code=422,
+                detail="Listening shortcut needs one modifier and one key, e.g. cmd+option+space. Plain keys are refused so typing is never hijacked.",
+            )
+        values["global_hotkey"] = normalized
     db.set_settings(user["id"], values)
 
     for key, value in body.secrets.items():
@@ -729,21 +795,17 @@ async def transcribe(file: UploadFile = File(...), user: dict = Depends(current_
     data = await file.read()
     if len(data) > 25 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="Audio file is too large (25 MB max)")
-    config = llm.provider_config(user["id"])
-    provider, key, project, model = "", "", "", ""
-    openai_key = get_key(user["id"], "openai_api_key")
-    gemini_key = get_key(user["id"], "gemini_api_key")
-    if openai_key:
-        provider, key, model = "openai", openai_key, "whisper-1"
-    elif gemini_key:
-        provider, key, model = "gemini", gemini_key, "gemini-2.0-flash"
-    elif config["provider"] == "gemini_oauth" and config.get("api_key"):
-        provider, key = "gemini_oauth", config["api_key"]
-        project, model = config.get("project", ""), "gemini-2.0-flash"
+    config = _transcription_config(user["id"])
+    if not config["ready"]:
+        raise HTTPException(
+            status_code=400,
+            detail="No transcription key is configured. Save an OpenAI or Gemini key under Settings → Voice in.",
+        )
     try:
         result = await voice.transcribe(data, file.filename or "speech.m4a",
                                         file.content_type or "audio/mp4",
-                                        provider, key, "", model, project)
+                                        config["provider"], config["key"], "",
+                                        config["model"], config["project"])
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=400, detail=str(exc))
     if not result.get("text"):
@@ -1201,8 +1263,45 @@ def native_config(request: Request):
         "wake_word_enabled": settings.get("wake_word_enabled", "on"),
         "always_listening": settings.get("always_listening", "off"),
         "global_hotkey": settings.get("global_hotkey", "cmd+shift+space"),
+        "voice_input_mode": settings.get("voice_input_mode", "apple"),
+        "transcription_provider": settings.get("transcription_provider", "openai"),
+        "transcription_model": settings.get("transcription_model", ""),
         "destructive_confirmation": settings.get("destructive_confirmation", "on"),
     }
+
+
+@app.post("/api/native/transcribe")
+async def native_transcribe(request: Request, file: UploadFile = File(...)):
+    """Transcribe a clip recorded by the signed Mac app using the user's key.
+
+    Only the per-launch bridge token can call this. The app has no browser
+    session, so we resolve the primary signed-in account on the server side.
+    """
+    token = request.headers.get("x-gravity-bridge", "")
+    if not native_bridge.allowed(token):
+        raise HTTPException(status_code=401, detail="Invalid native bridge token")
+    user_id = db.primary_user_id()
+    if not user_id:
+        raise HTTPException(status_code=503, detail="Sign in to Gravity AI once before using voice input.")
+    data = await file.read()
+    if len(data) > 25 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Audio file is too large (25 MB max)")
+    config = _transcription_config(user_id)
+    if not config["ready"]:
+        raise HTTPException(
+            status_code=400,
+            detail="No transcription key is configured. Save an OpenAI or Gemini key under Settings → Voice in.",
+        )
+    try:
+        result = await voice.transcribe(data, file.filename or "speech.wav",
+                                        file.content_type or "audio/wav",
+                                        config["provider"], config["key"], "",
+                                        config["model"], config["project"])
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail=str(exc))
+    if not result.get("text"):
+        raise HTTPException(status_code=422, detail="No speech was detected in that clip.")
+    return result
 
 
 @app.post("/api/permissions/request")

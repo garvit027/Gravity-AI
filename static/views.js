@@ -381,7 +381,7 @@ Views.computer = function computerView() {
     ['full_disk', 'Full Disk Access', p.full_disk_access, 'Lets Gravity read files you explicitly point it at. There is no macOS prompt; add Gravity AI manually.', 'full_disk'],
     ['automation', 'Automation', p.automation, 'Lets Gravity ask System Events about the frontmost app and drive other apps.', 'automation'],
     ['microphone', 'Microphone', mic, p.native_app
-      ? 'Native speech recognition hears your command on this Mac.'
+      ? 'Records a short clip for either Apple Dictation or your own transcription key.'
       : 'Used by your browser to capture speech for transcription.', 'microphone'],
     ['notifications', 'Notifications', p.notifications === true, 'Allows Gravity to post real macOS notifications.', 'notifications'],
   ];

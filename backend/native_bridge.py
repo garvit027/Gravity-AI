@@ -50,12 +50,13 @@ def update(payload: dict) -> None:
         "automation",
         "microphone",
         "speech_recognition",
+        "dictation_enabled",
         "notifications",
     ):
         if key in payload:
             clean[key] = payload[key]
     for key in ("accessibility", "screen_recording", "full_disk_access", "automation",
-                "microphone", "speech_recognition", "notifications"):
+                "microphone", "speech_recognition", "dictation_enabled", "notifications"):
         if key in clean:
             clean[key] = bool(clean[key])
     with _lock:

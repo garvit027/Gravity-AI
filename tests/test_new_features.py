@@ -309,6 +309,33 @@ class ScreenPresenceTests(NewFeatureBase):
         self.assertIn('data-act="enableDictation"', settings_view)
         self.assertIn("case 'enableDictation':", actions)
 
+    def test_key_based_voice_input_is_wired_end_to_end(self):
+        root = os.path.join(os.path.dirname(__file__), "..")
+        with open(os.path.join(root, "native", "GravityAI.swift"), encoding="utf-8") as handle:
+            swift = handle.read()
+        with open(os.path.join(root, "server.py"), encoding="utf-8") as handle:
+            server = handle.read()
+        with open(os.path.join(root, "backend", "db.py"), encoding="utf-8") as handle:
+            db_source = handle.read()
+        with open(os.path.join(root, "static", "views-settings.js"), encoding="utf-8") as handle:
+            settings_view = handle.read()
+        with open(os.path.join(root, "static", "actions.js"), encoding="utf-8") as handle:
+            actions = handle.read()
+
+        self.assertIn('if voiceInputMode == "key"', swift)
+        self.assertIn("private func startKeyRecording()", swift)
+        self.assertIn("api/native/transcribe", swift)
+        self.assertIn("window.GravityNative.onVoiceStatus", swift)
+        self.assertIn("virtualKeyCodes", swift)
+        self.assertIn("def _transcription_config", server)
+        self.assertIn('@app.post("/api/native/transcribe")', server)
+        self.assertIn("def _normalize_hotkey", server)
+        self.assertIn('"voice_input_mode": "apple"', db_source)
+        self.assertIn('id="voiceInputForm"', settings_view)
+        self.assertIn("My transcription key", settings_view)
+        self.assertIn('data-act="applyHotkey"', settings_view)
+        self.assertIn("case 'voiceInputForm':", actions)
+
 
 if __name__ == "__main__":
     unittest.main()
