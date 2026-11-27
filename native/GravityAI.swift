@@ -35,7 +35,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     private let defaultHotkey: UInt32 = 49   // VK_SPACE
 
     private static let speechUnavailableMessage =
-        "Speech recognition is unavailable on this Mac. Turn on Siri & Dictation in System Settings → Apple Intelligence & Siri (or Keyboard → Dictation), then try again."
+        "Speech recognition is unavailable because Siri & Dictation is off. Click “Enable voice input” in Settings → macOS permissions once, then press ⌘⇧Space again."
 
     private let speechRecognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
@@ -144,6 +144,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         appItem.submenu = appMenu
         appMenu.addItem(withTitle: "About Gravity AI", action: #selector(about), keyEquivalent: "")
         appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "Enable Voice Input…", action: #selector(enableVoiceInputMenu), keyEquivalent: "v")
         appMenu.addItem(withTitle: "Grant macOS Permissions…", action: #selector(grantPermissionsMenu), keyEquivalent: "p")
         appMenu.addItem(withTitle: "Reset macOS Permission Grants…", action: #selector(resetPermissionsMenu), keyEquivalent: "")
         appMenu.addItem(withTitle: "Reveal Gravity AI in Finder", action: #selector(revealAppMenu), keyEquivalent: "")
@@ -470,6 +471,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             publishPermissions(force: true)
         case "resetPermissions":
             resetPermissionGrants()
+        case "enableDictation":
+            enableDictation()
         case "revealApp":
             revealAppInFinder()
         case "openExternal":
@@ -514,6 +517,80 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     private func requestVoicePermissions() {
         AVCaptureDevice.requestAccess(for: .audio) { _ in self.publishPermissions(force: true) }
         SFSpeechRecognizer.requestAuthorization { _ in self.publishPermissions(force: true) }
+    }
+
+    /// One public-facing switch for the two separate macOS layers Gravity needs:
+    /// the system-wide Siri/Dictation toggle and this app's Microphone/Speech
+    /// Recognition grants. Everything is local; no account or admin password.
+    private func enableDictation() {
+        let writes = [
+            ["write", "com.apple.speech.recognition.AppleSpeechRecognition.prefs",
+             "DictationIMMasterDictationEnabled", "-bool", "true"],
+            ["write", "com.apple.assistant.support", "Dictation Enabled", "-bool", "true"],
+        ]
+        for arguments in writes {
+            let result = runDefaults(arguments)
+            guard result.ok else {
+                let detail = result.detail.isEmpty ? "macOS denied the change" : result.detail
+                sendVoiceSetup(false,
+                               "Could not turn on Dictation automatically: \(detail). Opening the correct Settings pane.")
+                openSettingsPane("dictation")
+                publishPermissions(force: true)
+                return
+            }
+        }
+
+        AVCaptureDevice.requestAccess(for: .audio) { _ in
+            SFSpeechRecognizer.requestAuthorization { _ in
+                DispatchQueue.main.async {
+                    self.publishPermissions(force: true)
+                    let dictation = self.dictationEnabled()
+                    let mic = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+                    let speech = SFSpeechRecognizer.authorizationStatus() == .authorized
+                    if dictation && mic && speech {
+                        self.sendVoiceSetup(true,
+                            "Voice input is enabled. Press ⌘⇧Space and speak. If macOS still says “Siri Unavailable”, quit and reopen Gravity AI once.")
+                    } else {
+                        self.sendVoiceSetup(false,
+                            "Dictation was enabled, but Gravity still needs voice access. Approve the macOS prompts or use the highlighted permission rows.")
+                        if !mic { self.openSettingsPane("microphone") }
+                        else if !speech { self.openSettingsPane("speech_recognition") }
+                        else { self.openSettingsPane("dictation") }
+                    }
+                }
+            }
+        }
+    }
+
+    private func runDefaults(_ arguments: [String]) -> (ok: Bool, detail: String) {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/defaults")
+        task.arguments = arguments
+        let errorPipe = Pipe()
+        task.standardError = errorPipe
+        do {
+            try task.run()
+            task.waitUntilExit()
+            let data = errorPipe.fileHandleForReading.readDataToEndOfFile()
+            let detail = String(data: data, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return (task.terminationStatus == 0, detail)
+        } catch {
+            return (false, error.localizedDescription)
+        }
+    }
+
+    private func dictationEnabled() -> Bool {
+        let domain = "com.apple.speech.recognition.AppleSpeechRecognition.prefs" as CFString
+        let key = "DictationIMMasterDictationEnabled" as CFString
+        guard let value = CFPreferencesCopyAppValue(key, domain) else { return false }
+        if let number = value as? NSNumber { return number.boolValue }
+        if let text = value as? String { return text == "1" || text.lowercased() == "true" }
+        return false
+    }
+
+    private func sendVoiceSetup(_ ok: Bool, _ message: String) {
+        callJS("window.GravityNative && window.GravityNative.onVoiceSetup(\(ok ? "true" : "false"), \(jsString(message)))")
     }
 
     /// Native wake gate. When always-listening is on, nothing is sent to the
@@ -729,6 +806,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             "automation": automationAllowed(prompt: false),
             "microphone": mic == .authorized,
             "speech_recognition": speech == .authorized,
+            "dictation_enabled": dictationEnabled(),
             "notifications": notificationsAuthorized,
         ]
     }
@@ -767,6 +845,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             requestVoicePermissions()
         case "speech_recognition":
             SFSpeechRecognizer.requestAuthorization { _ in self.publishPermissions(force: true) }
+        case "dictation":
+            enableDictation()
         case "automation":
             _ = automationAllowed(prompt: true)
         case "full_disk":
@@ -816,6 +896,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     private func openSettingsPane(_ pane: String) {
+        if pane == "dictation" {
+            // Apple has moved this pane between macOS versions; try the
+            // dedicated extension first, then the Keyboard anchor.
+            for raw in ["x-apple.systempreferences:com.apple.Dictation-Settings.extension",
+                        "x-apple.systempreferences:com.apple.Keyboard-Settings.extension?Dictation"] {
+                guard let url = URL(string: raw), NSWorkspace.shared.open(url) else { continue }
+                return
+            }
+            return
+        }
         let anchors: [String: String] = [
             "accessibility": "Privacy_Accessibility",
             "screen": "Privacy_ScreenCapture",
@@ -900,6 +990,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         ])
     }
 
+    @objc private func enableVoiceInputMenu() {
+        showMenuBarWindow()
+        enableDictation()
+    }
+
     @objc private func grantPermissionsMenu() {
         requestPermission("accessibility", openSettings: true)
         publishPermissions(force: true)
@@ -967,6 +1062,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         let menu = NSMenu()
         menu.addItem(withTitle: "Show Gravity AI", action: #selector(showMenuBarWindow), keyEquivalent: "")
         menu.addItem(withTitle: "Start Listening", action: #selector(startMenuBarListening), keyEquivalent: "")
+        menu.addItem(withTitle: "Enable Voice Input…", action: #selector(enableVoiceInputMenu), keyEquivalent: "")
         menu.addItem(.separator())
         menu.addItem(withTitle: "Grant macOS Permissions…", action: #selector(grantPermissionsMenu), keyEquivalent: "p")
         menu.addItem(.separator())

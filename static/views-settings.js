@@ -222,8 +222,16 @@ function permissionRows() {
   if (p.native_app) {
     items.push(['speech_recognition', 'Speech Recognition', p.speech_recognition,
       'Turn your spoken command into text on this Mac.']);
+    items.push(['dictation', 'Siri & Dictation', p.dictation_enabled === true,
+      'The macOS speech engine behind ⌘⇧Space and hands-free commands. One click turns it on.']);
   }
-  return items.map(([pane, label, ok, desc]) => `
+  return items.map(([pane, label, ok, desc]) => {
+    const button = pane === 'dictation'
+      ? `<button class="btn ${ok ? 'ghost' : 'primary'} small" data-act="enableDictation">${ok ? 'Check again' : 'Enable voice input'}</button>`
+      : pane === 'microphone'
+        ? `<button class="btn ghost small" data-act="requestMic">${ok ? 'Test mic' : 'Grant'}</button>`
+        : `<button class="btn ghost small" data-act="openPermission" data-pane="${pane}">${ok ? 'Open settings' : 'Grant'}</button>`;
+    return `
     <div class="perm-row">
       <div class="perm-row-main">
         ${H.dot(!!ok)}
@@ -231,10 +239,10 @@ function permissionRows() {
       </div>
       <div class="perm-row-actions">
         ${pane === 'full_disk' ? `<button class="btn ghost small" data-act="revealApp">Show in Finder</button>` : ''}
-        <button class="btn ghost small" data-act="${pane === 'microphone' ? 'requestMic' : 'openPermission'}"
-          ${pane !== 'microphone' ? `data-pane="${pane}"` : ''}>${ok ? 'Open settings' : 'Grant'}</button>
+        ${button}
       </div>
-    </div>`).join('');
+    </div>`;
+  }).join('');
 }
 
 function permissionGrantHint() {
@@ -456,6 +464,7 @@ Views.settings = function settingsView() {
         <div class="perm-list">${permissionRows()}</div>
         ${permissionGrantHint()}
         <div class="settings-foot">
+          <button class="btn primary" data-act="enableDictation">Enable voice input</button>
           <button class="btn ghost" data-act="refreshPermissions">Refresh status</button>
           <button class="btn ghost" data-act="openPermission" data-pane="accessibility">Open System Settings</button>
         </div>
@@ -573,16 +582,23 @@ const Onboarding = {
       if (p.native_app) {
         items.push(['speech_recognition', 'Speech Recognition', p.speech_recognition,
           'Turn your spoken command into text on this Mac.']);
+        items.push(['dictation', 'Siri & Dictation', p.dictation_enabled === true,
+          'The macOS speech engine behind ⌘⇧Space. One click turns it on.']);
       }
       body = `
         ${permissionAppLine()}
         <div class="onboard-list">
-          ${items.map(([pane, label, ok, desc]) => `
+          ${items.map(([pane, label, ok, desc]) => {
+            const button = pane === 'dictation'
+              ? `<button class="btn ${ok ? 'ghost' : 'primary'} small" data-act="enableDictation">${ok ? 'Granted' : 'Enable voice input'}</button>`
+              : `<button class="btn ghost small" data-act="${pane === 'microphone' ? 'requestMic' : 'openPermission'}" ${pane !== 'microphone' ? `data-pane="${pane}"` : ''}>${ok ? 'Granted' : 'Grant'}</button>`;
+            return `
             <div class="onboard-perm">
               ${H.dot(!!ok)}
               <div class="perm-main"><b>${H.esc(label)}</b><small>${H.esc(desc)}</small></div>
-              <button class="btn ghost small" data-act="${pane === 'microphone' ? 'requestMic' : 'openPermission'}" ${pane !== 'microphone' ? `data-pane="${pane}"` : ''}>${ok ? 'Granted' : 'Grant'}</button>
-            </div>`).join('')}
+              ${button}
+            </div>`;
+          }).join('')}
         </div>
         ${permissionGrantHint()}
         <p class="onboard-note">macOS only allows these to be changed in System Settings. Gravity opens the correct pane and asks macOS directly, so the switch is attached to “${H.esc(p.app_name || 'Gravity AI')}”. You can finish onboarding now and grant permissions later — blocked actions will tell you what is missing.</p>`;

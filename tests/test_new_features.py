@@ -289,10 +289,25 @@ class ScreenPresenceTests(NewFeatureBase):
         path = os.path.join(os.path.dirname(__file__), "..", "native", "GravityAI.swift")
         with open(path, encoding="utf-8") as handle:
             source = handle.read()
-        self.assertIn("Turn on Siri & Dictation", source)
+        self.assertIn("Siri & Dictation is off", source)
+        self.assertIn("enableDictation", source)
         self.assertIn("allowNetworkRetry", source)
         self.assertIn("requiresOnDeviceRecognition = onDevice", source)
         self.assertIn("networkSpeechRetry = false", source)
+
+    def test_one_click_voice_input_setup_is_wired(self):
+        root = os.path.join(os.path.dirname(__file__), "..")
+        with open(os.path.join(root, "native", "GravityAI.swift"), encoding="utf-8") as handle:
+            swift = handle.read()
+        with open(os.path.join(root, "static", "views-settings.js"), encoding="utf-8") as handle:
+            settings_view = handle.read()
+        with open(os.path.join(root, "static", "actions.js"), encoding="utf-8") as handle:
+            actions = handle.read()
+        self.assertIn('case "enableDictation":', swift)
+        self.assertIn("DictationIMMasterDictationEnabled", swift)
+        self.assertIn('"dictation_enabled": dictationEnabled()', swift)
+        self.assertIn('data-act="enableDictation"', settings_view)
+        self.assertIn("case 'enableDictation':", actions)
 
 
 if __name__ == "__main__":

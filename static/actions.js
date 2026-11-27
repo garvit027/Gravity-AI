@@ -340,6 +340,16 @@ async function handleAction(action, el) {
         }
         return;
       }
+      case 'enableDictation': {
+        if (!G.nativeBridge) {
+          toast('Install the Mac app to enable voice input with one click.', 'err');
+          return;
+        }
+        postNative({ action: 'enableDictation' });
+        toast('Turning on Siri & Dictation and asking macOS for voice access…');
+        setTimeout(() => { loadPermissions().then(renderView); }, 1600);
+        return;
+      }
       case 'requestMic': {
         if (G.nativeBridge) {
           postNative({ action: 'requestPermission', pane: 'microphone' });

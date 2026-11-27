@@ -812,6 +812,10 @@ function wireChrome() {
       renderView();
     },
     onSpeakEnd() { setSpeaking(false); },
+    onVoiceSetup(ok, message) {
+      toast(message || (ok ? 'Voice input is enabled.' : 'Voice input could not be enabled.'), ok ? 'ok' : 'err');
+      loadPermissions().then(renderView).catch(() => renderView());
+    },
     onPermissions(snapshot) { applyNativePermissions(snapshot); },
   };
 
