@@ -478,36 +478,59 @@ def _normalize_hotkey(raw: str) -> str:
 
 
 def _transcription_config(user_id: int) -> dict:
-    """Pick the user's chosen speech-to-text key, never a built-in fake key."""
+    """Use a connected account first. Keys are legacy fallback only.
+
+    A normal user signs in with ChatGPT (or Gemini where configured) and never
+    sees an API key field. We still honour stored keys for older installations,
+    but they are never required or surfaced in the Settings UI.
+    """
     settings = db.get_settings(user_id)
     provider = str(settings.get("transcription_provider") or "").strip().lower()
     model = str(settings.get("transcription_model") or "").strip()
+    account = llm.provider_config(user_id)
+    chatgpt_key = account.get("api_key", "") if account.get("provider") == "chatgpt" else ""
+    gemini_oauth_key = account.get("api_key", "") if account.get("provider") == "gemini_oauth" else ""
     openai_key = get_key(user_id, "openai_api_key")
     gemini_key = get_key(user_id, "gemini_api_key")
-    account = llm.provider_config(user_id)
 
-    if provider in {"", "auto"}:
-        if openai_key:
-            provider = "openai"
-        elif account.get("provider") == "gemini_oauth" and account.get("api_key"):
+    if provider in {"", "auto", "key"}:
+        if chatgpt_key:
+            provider = "chatgpt"
+        elif gemini_oauth_key:
             provider = "gemini_oauth"
+        elif openai_key:
+            provider = "openai"
         elif gemini_key:
             provider = "gemini"
+        else:
+            provider = "chatgpt"
 
+    def setup(provider_name: str, message: str) -> dict:
+        return {"provider": provider_name, "key": "", "project": "",
+                "model": model, "ready": False, "setup": message}
+
+    if provider == "chatgpt":
+        if chatgpt_key:
+            return {"provider": "chatgpt", "key": chatgpt_key, "project": "",
+                    "model": model or "whisper-1", "ready": True}
+        return setup("chatgpt", "Sign in with ChatGPT in Settings → Connections. No API key is needed.")
+    if provider == "gemini_oauth":
+        if gemini_oauth_key:
+            return {"provider": "gemini_oauth", "key": gemini_oauth_key,
+                    "project": account.get("project", ""),
+                    "model": model or "gemini-2.0-flash", "ready": True}
+        return setup("gemini_oauth", "Connect Gemini in Settings → Connections. No API key is needed.")
     if provider in {"openai", "openai_compatible", "whisper"}:
         if openai_key:
             return {"provider": "openai", "key": openai_key, "project": "",
                     "model": model or "whisper-1", "ready": True}
-    elif provider == "gemini":
+        return setup("chatgpt", "Sign in with ChatGPT in Settings → Connections. No API key is needed.")
+    if provider == "gemini":
         if gemini_key:
             return {"provider": "gemini", "key": gemini_key, "project": "",
                     "model": model or "gemini-2.0-flash", "ready": True}
-    elif provider == "gemini_oauth":
-        if account.get("provider") == "gemini_oauth" and account.get("api_key"):
-            return {"provider": "gemini_oauth", "key": account["api_key"],
-                    "project": account.get("project", ""),
-                    "model": model or "gemini-2.0-flash", "ready": True}
-    return {"provider": provider, "key": "", "project": "", "model": model, "ready": False}
+        return setup("gemini_oauth", "Connect Gemini in Settings → Connections. No API key is needed.")
+    return setup(provider, "No speech provider is available. Sign in with ChatGPT in Settings → Connections.")
 
 
 def _connection_payload(user: dict) -> dict:
@@ -799,7 +822,7 @@ async def transcribe(file: UploadFile = File(...), user: dict = Depends(current_
     if not config["ready"]:
         raise HTTPException(
             status_code=400,
-            detail="No transcription key is configured. Save an OpenAI or Gemini key under Settings → Voice in.",
+            detail=config.get("setup") or "Voice transcription is not set up. Sign in with ChatGPT in Settings → Connections.",
         )
     try:
         result = await voice.transcribe(data, file.filename or "speech.m4a",
@@ -1263,7 +1286,7 @@ def native_config(request: Request):
         "wake_word_enabled": settings.get("wake_word_enabled", "on"),
         "always_listening": settings.get("always_listening", "off"),
         "global_hotkey": settings.get("global_hotkey", "cmd+shift+space"),
-        "voice_input_mode": settings.get("voice_input_mode", "apple"),
+        "voice_input_mode": settings.get("voice_input_mode", "account"),
         "transcription_provider": settings.get("transcription_provider", "auto"),
         "transcription_model": settings.get("transcription_model", ""),
         "destructive_confirmation": settings.get("destructive_confirmation", "on"),
@@ -1290,7 +1313,7 @@ async def native_transcribe(request: Request, file: UploadFile = File(...)):
     if not config["ready"]:
         raise HTTPException(
             status_code=400,
-            detail="No transcription key is configured. Save an OpenAI or Gemini key under Settings → Voice in.",
+            detail=config.get("setup") or "Voice transcription is not set up. Sign in with ChatGPT in Settings → Connections.",
         )
     try:
         result = await voice.transcribe(data, file.filename or "speech.wav",

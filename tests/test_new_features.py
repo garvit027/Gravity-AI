@@ -309,7 +309,7 @@ class ScreenPresenceTests(NewFeatureBase):
         self.assertIn('data-act="enableDictation"', settings_view)
         self.assertIn("case 'enableDictation':", actions)
 
-    def test_key_based_voice_input_is_wired_end_to_end(self):
+    def test_account_based_voice_input_and_shortcut_recorder_are_wired(self):
         root = os.path.join(os.path.dirname(__file__), "..")
         with open(os.path.join(root, "native", "GravityAI.swift"), encoding="utf-8") as handle:
             swift = handle.read()
@@ -322,18 +322,25 @@ class ScreenPresenceTests(NewFeatureBase):
         with open(os.path.join(root, "static", "actions.js"), encoding="utf-8") as handle:
             actions = handle.read()
 
-        self.assertIn('if voiceInputMode == "key"', swift)
+        self.assertIn("if usesAccountListening", swift)
         self.assertIn("private func startKeyRecording()", swift)
+        self.assertIn('case "suspendHotkey":', swift)
+        self.assertIn('case "resumeHotkey":', swift)
         self.assertIn("api/native/transcribe", swift)
         self.assertIn("window.GravityNative.onVoiceStatus", swift)
         self.assertIn("virtualKeyCodes", swift)
         self.assertIn("def _transcription_config", server)
         self.assertIn('@app.post("/api/native/transcribe")', server)
+        self.assertIn("Sign in with ChatGPT in Settings → Connections. No API key is needed.", server)
         self.assertIn("def _normalize_hotkey", server)
-        self.assertIn('"voice_input_mode": "apple"', db_source)
+        self.assertIn('"voice_input_mode": "account"', db_source)
         self.assertIn('id="voiceInputForm"', settings_view)
-        self.assertIn("My transcription key", settings_view)
-        self.assertIn('data-act="applyHotkey"', settings_view)
+        self.assertIn("My connected account", settings_view)
+        self.assertNotIn('name="openai_api_key"', settings_view)
+        self.assertNotIn('name="gemini_api_key"', settings_view)
+        self.assertIn('data-act="recordHotkey"', settings_view)
+        self.assertIn("case 'recordHotkey':", actions)
+        self.assertIn("function startHotkeyRecorder", actions)
         self.assertIn("case 'voiceInputForm':", actions)
 
 

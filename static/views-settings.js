@@ -339,30 +339,41 @@ Views.settings = function settingsView() {
     <section class="card settings-section">
       <div class="settings-head">
         <div class="settings-icon">◉</div>
-        <div><h3>Voice in</h3><p>Choose how your shortcut turns speech into a command. “My key” does not use Siri at all.</p></div>
+        <div><h3>Voice in</h3><p>One signed-in account handles speech. No API keys, no Siri setup.</p></div>
       </div>
       <div class="settings-body">
         <form id="voiceInputForm">
           <div class="form-grid">
             <label class="field span-2"><span>Listening engine</span><select name="voice_input_mode">
-              <option value="key" ${s.voice_input_mode === 'key' ? 'selected' : ''}>My transcription key — recommended when Siri is unavailable</option>
-              <option value="apple" ${s.voice_input_mode !== 'key' ? 'selected' : ''}>Apple Dictation / Siri</option>
+              <option value="account" ${s.voice_input_mode === 'account' || s.voice_input_mode === 'key' ? 'selected' : ''}>My connected account — recommended, no Siri needed</option>
+              <option value="apple" ${s.voice_input_mode !== 'account' && s.voice_input_mode !== 'key' ? 'selected' : ''}>Apple Dictation / Siri</option>
             </select></label>
-            <label class="field"><span>Key provider</span><select name="transcription_provider">
-              <option value="auto" ${!s.transcription_provider || s.transcription_provider === 'auto' ? 'selected' : ''}>Auto — use any key I saved</option>
-              <option value="openai" ${s.transcription_provider === 'openai' ? 'selected' : ''}>OpenAI / Whisper key</option>
-              <option value="gemini" ${s.transcription_provider === 'gemini' ? 'selected' : ''}>Gemini API key</option>
-              <option value="gemini_oauth" ${s.transcription_provider === 'gemini_oauth' ? 'selected' : ''}>Gemini account (Google sign-in)</option>
+            <label class="field"><span>Speech account</span><select name="transcription_provider">
+              <option value="auto" ${!s.transcription_provider || ['auto', 'key', 'openai', 'gemini'].includes(s.transcription_provider) ? 'selected' : ''}>Auto — use whichever account is connected</option>
+              <option value="chatgpt" ${s.transcription_provider === 'chatgpt' ? 'selected' : ''}>ChatGPT account</option>
+              <option value="gemini_oauth" ${s.transcription_provider === 'gemini_oauth' ? 'selected' : ''}>Gemini account</option>
             </select></label>
-            <label class="field"><span>Transcription model <small class="muted">(optional)</small></span><input name="transcription_model" value="${H.attr(s.transcription_model || '')}" placeholder="whisper-1 or gemini-2.0-flash"></label>
-            <label class="field"><span>OpenAI key ${secretState(secrets.openai_api_key)}</span><input name="openai_api_key" type="password" autocomplete="off" placeholder="${secrets.openai_api_key ? '•••••••• (saved)' : 'sk-…'}"></label>
-            <label class="field"><span>Gemini key ${secretState(secrets.gemini_api_key)}</span><input name="gemini_api_key" type="password" autocomplete="off" placeholder="${secrets.gemini_api_key ? '•••••••• (saved)' : 'AIza…'}"></label>
+            <label class="field"><span>Transcription model <small class="muted">(optional)</small></span><input name="transcription_model" value="${H.attr(s.transcription_model || '')}" placeholder="whisper-1"></label>
             <label class="field span-2"><span>Listening shortcut</span><input name="global_hotkey" value="${H.attr(s.global_hotkey || 'cmd+shift+space')}" placeholder="cmd+option+space"></label>
           </div>
-          <p class="fineprint" style="margin:2px 0 14px">With “My key”, the Mac records a short clip locally, sends it to your own key, and pastes the real transcript into the command box. The shortcut must include <b>cmd</b>, <b>ctrl</b>, <b>alt</b> or <b>shift</b> plus one key — examples: <span class="mono">cmd+option+space</span>, <span class="mono">ctrl+shift+k</span>, <span class="mono">cmd+shift+f12</span>. Plain Space is refused so typing is never hijacked.</p>
+          <div class="conn-row" style="margin:2px 0 10px">
+            <div class="conn-row-main"><div><b>ChatGPT</b><small>Sign in once with your Plus or Pro account.</small></div></div>
+            <div class="conn-row-side">${connectionBadge(connectionState('chatgpt'))}
+              <button class="btn ghost small" type="button" data-act="connectConnection" data-provider="chatgpt">${connectionState('chatgpt').connected ? 'Reconnect' : 'Sign in'}</button>
+            </div>
+          </div>
+          ${googleClientConfigured() ? `<div class="conn-row" style="margin:0 0 10px">
+            <div class="conn-row-main"><div><b>Gemini</b><small>Optional second speech account.</small></div></div>
+            <div class="conn-row-side">${connectionBadge(connectionState('gemini_oauth'))}
+              <button class="btn ghost small" type="button" data-act="connectConnection" data-provider="gemini_oauth">${connectionState('gemini_oauth').connected ? 'Reconnect' : 'Sign in'}</button>
+            </div>
+          </div>` : ''}
+          <p class="fineprint" id="hotkeyRecordStatus" style="margin:2px 0 10px">Click <b>Record shortcut</b>, then press your keys. Recording stops automatically after 3 seconds.</p>
+          <p class="fineprint" style="margin:2px 0 14px">With “My connected account”, Gravity records a short clip locally, sends it through your signed-in account, and pastes the real transcript into the command box. A shortcut needs <b>cmd</b>, <b>ctrl</b>, <b>alt</b> or <b>shift</b> plus one key; plain Space is refused so typing is never hijacked.</p>
           <div class="settings-foot">
-            <div class="actions-row" style="display:flex;gap:8px">
+            <div class="actions-row" style="display:flex;gap:8px;flex-wrap:wrap">
               <button class="btn primary" type="submit">Save voice input</button>
+              <button class="btn ghost" type="button" data-act="recordHotkey">Record shortcut</button>
               <button class="btn ghost" type="button" data-act="applyHotkey">Apply shortcut now</button>
             </div>
           </div>

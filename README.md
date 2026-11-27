@@ -64,7 +64,7 @@ For the exact code-level behavior behind every command — the pipeline, all 59 
 - **A ChatGPT Plus or Pro account** for ChatGPT account sign-in. The plan-use scope must be granted on the consent screen.
 - **SMTP credentials** if you want email without connecting Gmail. Without Gmail or SMTP, mail is sent through the Gmail tab already signed in to your browser; if that is unavailable, it stays a draft and says why.
 - **macOS permissions** for desktop control. Nothing is silently granted.
-- **A speech provider credential** — a Gemini via Google account connection, or an existing OpenAI/Gemini key — only if you use the web version in a browser without Web Speech support. The native app uses on-device macOS speech.
+- **A ChatGPT sign-in** for press-to-talk transcription. The Mac app records locally and uses your connected account; no API key and no Siri setup are needed. Apple Dictation remains an optional fallback.
 - **ElevenLabs key** only for premium server speech. Optional.
 
 ---
@@ -225,7 +225,7 @@ The LLM receives real tool definitions for Gmail, Sheets, Docs, Drive and Calend
 
 - **Native app:** macOS Speech.framework with partial transcripts. Speak, pause, and the final transcript is sent automatically.
 - **Web (Safari/Chrome):** Web Speech API, live interim transcript.
-- **Fallback:** MediaRecorder uploads to `/api/voice/transcribe`, which uses a Gemini account connection, or an existing OpenAI/Whisper or Gemini key.
+- **Fallback:** MediaRecorder uploads to `/api/voice/transcribe`, which uses your connected ChatGPT account (or Gemini where configured). Older stored API keys remain a silent fallback for existing installs.
 - **Voice out:** set **Settings → Voice out** to *Browser / Mac system voice* or *Server voice*. Native uses `NSSpeechSynthesizer`; server uses `say` or ElevenLabs.
 - **Hands-free:** toggle it on the Command center. Gravity keeps listening, restarts the mic after every reply, and can require the wake phrase “Hey Gravity”. Speaking while Gravity is talking stops the reply immediately (barge-in).
 - `⌥ Space` starts listening anywhere. `⌘K` focuses the command box. `Esc` stops listening.
@@ -424,9 +424,9 @@ What these tests deliberately do **not** claim: they cannot complete a real Goog
 | Screenshot fails | Screen Recording is not granted, or the screen is locked. |
 | Pressing Space in another app starts listening | Quit Gravity and reopen the rebuilt **Gravity AI.app**. Builds before Nov 26 registered Space without modifiers; current builds refuse modifier-less global hotkeys and use `cmd+shift+space`. |
 | “Speech recognition unavailable” / “Siri is not available right now” | In the Mac app, click **Settings → macOS permissions → Enable voice input** (or **Gravity AI menu → Enable Voice Input…**). That one click turns on Siri & Dictation and asks for Microphone + Speech Recognition; no admin password or account is needed. Gravity retries once with network speech when local assets fail, and says so. |
-| Siri stays unavailable, or you do not want to enable it | Open **Settings → Voice in** and choose **My transcription key**. Save an OpenAI/Whisper or Gemini key, tap the mic or press your shortcut, and Gravity records locally then sends the clip to your key. Siri is not involved. |
-| Want a different listening shortcut | **Settings → Voice in → Listening shortcut**, e.g. `cmd+option+space` or `ctrl+shift+k`, then **Apply shortcut now**. A modifier is mandatory so plain Space is never hijacked. |
-| Voice input unavailable on web | Use Safari/Chrome, or connect Google for Gemini transcription. An existing OpenAI/Gemini key also works. |
+| Siri stays unavailable, or you do not want to enable it | Open **Settings → Voice in** and choose **My connected account**, then sign in with ChatGPT in the same card. Tap the mic or press your shortcut; Gravity records locally and transcribes through your account. No API key and no Siri. |
+| Want a different listening shortcut | **Settings → Voice in → Record shortcut**, press your keys, and Gravity saves it automatically (recording stops after 3 seconds). A modifier is mandatory so plain Space is never hijacked. |
+| Voice input unavailable on web | Use Safari/Chrome, or sign in with ChatGPT under Settings → Connections. Older stored keys are still accepted silently. |
 | Provider test fails | Sign in under Settings → Accounts & connections, check the Google Cloud project ID and model, or make sure Ollama is running locally. |
 | Old API key provider still saved | Expected. Gravity ignores legacy keys for reasoning: connect an account, pick Ollama, or stay on the labelled local engine. |
 | No Google rows in Accounts & connections | Expected when no Google OAuth client is installed. Gmail, Docs and Sheets use the browser you are already signed into; nothing needs configuring. |

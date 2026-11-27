@@ -45,6 +45,107 @@ async function runScreenRequest(path, body = {}) {
   return G.screenResult || {};
 }
 
+let hotkeyRecorder = null;
+
+function hotkeyKeyName(event) {
+  const code = event.code || '';
+  if (/^Key[A-Z]$/.test(code)) return code.slice(3).toLowerCase();
+  if (/^Digit[0-9]$/.test(code)) return code.slice(5);
+  if (/^F([1-9]|1[0-2])$/.test(code)) return code.toLowerCase();
+  const named = {
+    Space: 'space', Enter: 'return', NumpadEnter: 'return', Tab: 'tab',
+    Escape: 'esc', Backspace: 'delete', ArrowLeft: 'left', ArrowRight: 'right',
+    ArrowUp: 'up', ArrowDown: 'down',
+  };
+  if (named[code]) return named[code];
+  return event.key && event.key.length === 1 ? event.key.toLowerCase() : '';
+}
+
+/** Capture a real key sequence, then save it. Auto-stops after 3 seconds. */
+function startHotkeyRecorder(button) {
+  if (hotkeyRecorder) return;
+  const input = document.querySelector('#voiceInputForm [name="global_hotkey"]');
+  const status = $('#hotkeyRecordStatus');
+  if (!input) return;
+
+  const previous = input.value || 'cmd+shift+space';
+  const originalLabel = button.textContent;
+  let pendingSpec = '';
+  let finalSpec = previous;
+  let done = false;
+  let timeout = null;
+  let finalizeTimer = null;
+
+  button.textContent = 'Recording…';
+  if (status) status.innerHTML = '<b>Recording…</b> press your shortcut (Cmd, Ctrl, Alt or Shift plus one key). Stops automatically in 3 seconds.';
+  if (G.nativeBridge) postNative({ action: 'suspendHotkey' });
+
+  const cleanup = () => {
+    clearTimeout(timeout);
+    clearTimeout(finalizeTimer);
+    document.removeEventListener('keydown', onKeyDown, true);
+    document.removeEventListener('keyup', onKeyUp, true);
+    button.textContent = originalLabel;
+    hotkeyRecorder = null;
+    if (G.nativeBridge) postNative({ action: 'resumeHotkey', spec: finalSpec });
+  };
+
+  const finish = (spec, cancelled = false) => {
+    if (done) return;
+    done = true;
+    if (!cancelled && spec) {
+      finalSpec = spec;
+      input.value = spec;
+      if (status) status.innerHTML = `<b>Saved shortcut:</b> <span class="mono">${H.esc(spec)}</span>. Press it to listen.`;
+      toast(`Shortcut saved: ${spec}`, 'ok');
+      api('/settings', { method: 'PUT', body: { values: { global_hotkey: spec } } })
+        .then((result) => { G.settings = result; })
+        .catch((err) => toast(`Shortcut saved in this window but not on the server: ${err.message}`, 'err'));
+    } else if (status) {
+      status.textContent = cancelled ? 'Recording cancelled.' : 'No shortcut recorded. Click Record shortcut and press your keys.';
+    }
+    cleanup();
+  };
+
+  const onKeyDown = (event) => {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    event.stopPropagation();
+    if (event.key === 'Escape') { finish('', true); return; }
+    if (event.repeat) return;
+    const key = hotkeyKeyName(event);
+    if (!key) return; // modifier key on its own
+    const mods = [];
+    if (event.metaKey) mods.push('cmd');
+    if (event.ctrlKey) mods.push('ctrl');
+    if (event.altKey) mods.push('alt');
+    if (event.shiftKey) mods.push('shift');
+    if (!mods.length) {
+      pendingSpec = '';
+      if (status) status.textContent = 'Add Cmd, Ctrl, Alt or Shift as well — plain keys are refused.';
+      return;
+    }
+    pendingSpec = [...mods, key].join('+');
+    if (status) status.textContent = `Got ${pendingSpec} — release to confirm.`;
+    clearTimeout(finalizeTimer);
+    finalizeTimer = setTimeout(() => finish(pendingSpec), 200);
+  };
+
+  const onKeyUp = (event) => {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    event.stopPropagation();
+    if (pendingSpec && !finalizeTimer) {
+      finalizeTimer = setTimeout(() => finish(pendingSpec), 200);
+    }
+  };
+
+  hotkeyRecorder = true;
+  document.addEventListener('keydown', onKeyDown, true);
+  document.addEventListener('keyup', onKeyUp, true);
+  timeout = setTimeout(() => finish(pendingSpec, !pendingSpec), 3000);
+}
+
 async function handleAction(action, el) {
   try {
     switch (action) {
@@ -832,27 +933,28 @@ async function handleSubmit(event) {
       }
       case 'voiceInputForm': {
         const values = {
-          voice_input_mode: fieldValue(form, 'voice_input_mode') || 'apple',
+          voice_input_mode: fieldValue(form, 'voice_input_mode') || 'account',
           transcription_provider: fieldValue(form, 'transcription_provider') || 'auto',
           transcription_model: fieldValue(form, 'transcription_model') || '',
           global_hotkey: fieldValue(form, 'global_hotkey') || 'cmd+shift+space',
         };
-        const secrets = {};
-        const openaiKey = fieldValue(form, 'openai_api_key');
-        const geminiKey = fieldValue(form, 'gemini_api_key');
-        if (openaiKey) secrets.openai_api_key = openaiKey;
-        if (geminiKey) secrets.gemini_api_key = geminiKey;
-        const result = await api('/settings', { method: 'PUT', body: { values, secrets } });
+        const result = await api('/settings', { method: 'PUT', body: { values } });
         G.settings = result;
         G.provider = result.provider;
         if (G.nativeBridge) postNative({ action: 'setHotkey', spec: values.global_hotkey });
-        const hasKey = result.secrets && (result.secrets.openai_api_key || result.secrets.gemini_api_key);
-        toast(values.voice_input_mode === 'key'
-          ? (hasKey
-            ? `Using your key for voice input. Press ${values.global_hotkey} or tap the mic.`
-            : 'Voice input saved. Add an OpenAI or Gemini key above before using your own key.')
-          : 'Voice input will use Apple Dictation.', values.voice_input_mode !== 'key' || hasKey ? 'ok' : 'err');
+        const account = (G.connections && G.connections.connections) || {};
+        const connected = account.chatgpt?.connected || account.gemini_oauth?.connected;
+        const accountMode = values.voice_input_mode === 'account' || values.voice_input_mode === 'key';
+        toast(accountMode
+          ? (connected
+            ? `Voice input saved. Press ${values.global_hotkey} or tap the mic.`
+            : 'Voice input saved. Sign in with ChatGPT above first — no API key needed.')
+          : 'Voice input will use Apple Dictation.', accountMode && !connected ? 'err' : 'ok');
         renderView();
+        return;
+      }
+      case 'recordHotkey': {
+        startHotkeyRecorder(el);
         return;
       }
       case 'voiceForm': {

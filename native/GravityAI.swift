@@ -27,6 +27,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     private var statusItem: NSStatusItem?
     private var menuBarMode = false
     private var registeredHotkey = ""
+    private var suspendedHotkey = ""
     private var hotKeyRef: EventHotKeyRef?
     private var hotKeyEventHandler: EventHandlerRef?
     private var wakeWordListening = false
@@ -35,7 +36,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     private let defaultHotkey: UInt32 = 49   // VK_SPACE
 
     private static let speechUnavailableMessage =
-        "Speech recognition is unavailable because Siri & Dictation is off. Click “Enable voice input” in Settings → macOS permissions, or switch Settings → Voice in → Listening engine to “My transcription key” to bypass Siri entirely."
+        "Speech recognition is unavailable because Siri & Dictation is off. Click “Enable voice input” in Settings → macOS permissions, or switch Settings → Voice in → Listening engine to “My connected account” to bypass Siri entirely."
 
     private let speechRecognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
@@ -47,8 +48,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
     // Server-backed listening: record locally, then use the user's own key.
     // This path never touches SFSpeechRecognizer and does not need Siri.
-    private var voiceInputMode = "apple"
+    private var voiceInputMode = "account"
     private var transcriptionProvider = "auto"
+
+    /// Legacy installs may still store "key"; both mean server-backed listening.
+    private var usesAccountListening: Bool {
+        voiceInputMode == "account" || voiceInputMode == "key"
+    }
     private var transcriptionModel = ""
     private let keyAudioEngine = AVAudioEngine()
     private var keyAudioFile: AVAudioFile?
@@ -362,16 +368,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             guard let data,
                   let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
             DispatchQueue.main.async {
-                let mode = object["voice_input_mode"] as? String ?? "apple"
+                let mode = object["voice_input_mode"] as? String ?? "account"
                 if mode != self.voiceInputMode {
-                    if mode == "key" {
+                    if mode == "key" || mode == "account" {
                         self.stopRecognition()
                     } else if self.keyAudioEngine.isRunning {
                         self.stopKeyRecording()
                     }
                     self.voiceInputMode = mode
                 }
-                self.transcriptionProvider = object["transcription_provider"] as? String ?? "openai"
+                self.transcriptionProvider = object["transcription_provider"] as? String ?? "auto"
                 self.transcriptionModel = object["transcription_model"] as? String ?? ""
 
                 let wakeEnabled = object["wake_word_enabled"] as? String ?? "on"
@@ -477,6 +483,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
                 registerGlobalHotkey(spec)
                 UserDefaults.standard.set(spec, forKey: "gravity.global_hotkey")
             }
+        case "suspendHotkey":
+            // While the Settings page is capturing keys, the registered global
+            // shortcut must not fire and start listening or change the window.
+            suspendedHotkey = registeredHotkey
+            unregisterHotkey()
+        case "resumeHotkey":
+            let spec = body["spec"] as? String ?? suspendedHotkey
+            registeredHotkey = ""
+            registerGlobalHotkey(spec.isEmpty
+                ? (UserDefaults.standard.string(forKey: "gravity.global_hotkey") ?? "cmd+shift+space")
+                : spec)
+            suspendedHotkey = ""
         case "speak":
             let text = body["text"] as? String ?? ""
             speakNative(text, voice: body["voice"] as? String ?? "", wordsPerMinute: body["rate"] as? Int ?? 180)
@@ -539,10 +557,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
     // MARK: - Speech in
 
-    /// The hotkey, orb and menu item all land here. “My transcription key”
+    /// The hotkey, orb and menu item all land here. “My connected account”
     /// records locally and uploads the clip; Apple mode keeps the Siri path.
     private func startListening() {
-        if voiceInputMode == "key" {
+        if usesAccountListening {
             startKeyRecording()
         } else {
             startRecognition()
@@ -558,12 +576,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     private func setWakeListening(_ enabled: Bool) {
-        if enabled && voiceInputMode == "key" {
+        if enabled && usesAccountListening {
             wakeWordListening = false
             if !wakeModeNoticeShown {
                 wakeModeNoticeShown = true
                 sendVoiceStatus(false,
-                    "Hands-free uses Apple speech. Switch Listening engine back to Apple Dictation to use it, or leave it off and tap to talk with your key.")
+                    "Hands-free uses Apple speech. Switch Listening engine back to Apple Dictation to use it, or leave it off and tap to talk with your connected account.")
             }
             return
         }
@@ -776,7 +794,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         if let keyRecordingTimer {
             RunLoop.main.add(keyRecordingTimer, forMode: .common)
         }
-        sendVoiceStatus(true, "Listening with your key… tap again or pause to send.")
+        sendVoiceStatus(true, "Listening… tap again or pause to send.")
     }
 
     private func stopKeyRecording() {
@@ -789,7 +807,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         keyAudioFile = nil
         let url = keyRecordingURL
         keyRecordingURL = nil
-        sendVoiceStatus(false, "Transcribing with your key…")
+        sendVoiceStatus(false, "Transcribing with your connected account…")
 
         guard let url, let data = try? Data(contentsOf: url), data.count > 1000 else {
             sendError("I did not hear anything. Tap the mic and speak a short command.")
@@ -835,7 +853,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
                 if status == 503 {
                     self.sendError("Sign in to Gravity AI once in the app, then use voice input.")
                 } else if status == 400 || status == 422 {
-                    self.sendError("\(detail) Check Settings → Voice in.")
+                    self.sendError("\(detail) Check Settings → Connections or Voice in.")
                 } else {
                     self.sendError("\(detail) (\(status))")
                 }
@@ -1316,6 +1334,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
     // MARK: - Global hotkey
 
+    private func unregisterHotkey() {
+        if let hotKeyRef { UnregisterEventHotKey(hotKeyRef) }
+        if let hotKeyEventHandler { RemoveEventHandler(hotKeyEventHandler) }
+        self.hotKeyRef = nil
+        self.hotKeyEventHandler = nil
+        registeredHotkey = ""
+    }
+
     private func registerGlobalHotkey(_ spec: String) {
         if registeredHotkey == spec { return }
         let parsed = parseHotkey(spec)
@@ -1331,8 +1357,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             print("[gravity] Refusing to register modifier-less hotkey '\(spec)'; use cmd+shift+space.")
             return
         }
-        if let hotKeyRef { UnregisterEventHotKey(hotKeyRef) }
-        if let hotKeyEventHandler { RemoveEventHandler(hotKeyEventHandler) }
+        unregisterHotkey()
         var hotKeyID = EventHotKeyID()
         hotKeyID.signature = OSType(0x47726176) // 'Grav'
         hotKeyID.id = UInt32(1)
@@ -1366,7 +1391,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         networkSpeechRetry = false
-        if voiceInputMode == "key" && keyAudioEngine.isRunning {
+        if usesAccountListening && keyAudioEngine.isRunning {
             stopKeyRecording()
         } else {
             startListening()

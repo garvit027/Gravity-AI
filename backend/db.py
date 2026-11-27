@@ -513,9 +513,9 @@ DEFAULT_SETTINGS = {
     "voice_engine": "browser",
     "voice_rate": "180",
     "voice_out": "on",
-    # Voice in: apple = Siri/Dictation, key = record locally and use the
-    # user's transcription key through the local engine.
-    "voice_input_mode": "apple",
+    # Voice in: apple = Siri/Dictation, account = record locally and use the
+    # user's connected ChatGPT/Gemini account through the local engine.
+    "voice_input_mode": "account",
     "transcription_provider": "auto",
     "transcription_model": "",
     "email_from": "",
